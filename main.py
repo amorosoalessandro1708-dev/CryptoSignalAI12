@@ -271,15 +271,12 @@ def format_signal(s: dict) -> str:
   tf = s.get("timeframe", "4H")
   if s.get("mode") == REJECTION_MODE:
     return (
-      f"{emoji} {s['direction']} | {sym} | {tf} | {REJECTION_MODE}\n\n"
+      f"{emoji} {s['direction']} | {sym} | {tf}\n\n"
       f"Entry: {price_string(s['entry'])}\n"
-      f"Stop Loss: {price_string(s['sl'])} (estremo rifiuto +/- 1 ATR{tf})\n"
-      f"TP1: {price_string(s['tp1'])} (+/-0.50%)\n"
-      f"TP2: {price_string(s['tp2'])} (+/-1.00%)\n"
-      f"TP3: {price_string(s['tp3'])} (+/-1.50%)\n\n"
-      f"Livello 24h: {price_string(s['level'])}\n"
-      f"Prezzo rifiuto: {price_string(s['rejection_price'])}\n"
-      f"Conferma: {s['confirm_bars']} M15 direzionali\n"
+      f"Stop Loss: {price_string(s['sl'])}\n"
+      f"TP1: {price_string(s['tp1'])}\n"
+      f"TP2: {price_string(s['tp2'])}\n"
+      f"TP3: {price_string(s['tp3'])}\n\n"
       f"Orario: {when} (Roma)\n"
       "SOLO SEGNALE - nessun ordine automatico"
     )
