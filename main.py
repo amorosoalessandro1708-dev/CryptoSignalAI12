@@ -34,49 +34,11 @@ ADDED_10 = [
 ]
 SYMBOLS = ORIGINAL_50 + ADDED_10
 assert len(SYMBOLS) == 60 and len(set(SYMBOLS)) == 60
-M15_SYMBOLS = {"BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT",
-       "LINKUSDT", "AVAXUSDT", "LTCUSDT", "ADAUSDT", "DOGEUSDT"}
-assert M15_SYMBOLS <= set(SYMBOLS)
 BOT_NAME = "MOMENTUM 4H 60"
-BOT_VERSION = "1.11"
+BOT_VERSION = "1.12"
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
-FOUR_HOUR_LOOKBACK = 6
-FOUR_HOUR_BODY_MIN = 0.55
-FOUR_HOUR_EACH_WICK_MAX = 0.225
-ONE_HOUR_LOOKBACK = 48
-ONE_HOUR_BODY_MIN = FOUR_HOUR_BODY_MIN
-ONE_HOUR_EACH_WICK_MAX = FOUR_HOUR_EACH_WICK_MAX
-FIFTEEN_MIN_BODY_MIN = 0.85
-FIFTEEN_MIN_EACH_WICK_MAX = 0.075
-FIFTEEN_MIN_WICKS_SUM_MAX = 0.15
-VOLUME_LOOKBACK = 20
-DIRECT_VOLUME_MIN = 1.50
-RETEST_TOUCH_VOLUME_MAX = 1.00
-RETEST_BOUNCE_VOLUME_MIN = 1.00
-SL_BUFFER_ATR4H = 1.00
-SL_BUFFER_ATR1H = 1.00
 ATR_PERIOD = 14
-TAKE_PROFITS_PERCENT = (0.02, 0.04, 0.06)
-TAKE_PROFITS_1H_PERCENT = (0.005, 0.01, 0.015)
-BTC_STRUCTURE_HOURS = 6
-BTC_GROUP_SIZE = 3
-DIRECT_LIFETIME_HOURS = 1
-RETEST_LIFETIME_HOURS = 8
-RETEST_MAX_EXCURSION_ATR4H = 1.00
-M15_BREAKOUT_BARS = 24
-M15_VOLUME_LOOKBACK = 20
-M15_RETEST_TOUCH_VOLUME_MAX = 1.00
-M15_RETEST_BOUNCE_VOLUME_MIN = 1.00
-M15_BOUNCE_BODY_MIN = 0.60
-M15_BOUNCE_EACH_WICK_MAX = 0.20
-M15_RETEST_LIFETIME_BARS = 16
-M15_RETEST_MAX_EXCURSION_ATR = 1.00
-M15_SETUP_STRATEGY_VERSION = "BREAKOUT24_RETEST16_WICK020"
-M15_ATR_PERIOD = 14
-M15_SL_BUFFER_ATR_MULTIPLIER = 1.00
-M15_TAKE_PROFITS_PERCENT = (0.004, 0.007, 0.01)
-M15_COOLDOWN_BARS = 8
 REJECTION_LOOKBACK_4H = 6
 REJECTION_LOOKBACK_1H = 24
 REJECTION_WICK_BODY_4H = 2.0
@@ -94,8 +56,6 @@ HISTORY_LIMIT = 420
 FIFTEEN_MIN_MS = 15 * 60 * 1000
 ONE_HOUR_MS = 60 * 60 * 1000
 FOUR_HOURS_MS = 4 * ONE_HOUR_MS
-DIRECT_LIFETIME_MS = DIRECT_LIFETIME_HOURS * ONE_HOUR_MS
-RETEST_LIFETIME_MS = RETEST_LIFETIME_HOURS * ONE_HOUR_MS
 EVENT_LOOP_POLL_SECONDS = 0.10
 EVENT_DEBOUNCE_SECONDS = 2.0
 EVENT_MAX_RETRY_SECONDS = 40.0
@@ -138,22 +98,6 @@ def ratios(c: dict) -> Optional[tuple[float, float, float]]:
   upper = max(0.0, c["h"] - max(c["o"], c["c"])) / span
   lower = max(0.0, min(c["o"], c["c"]) - c["l"]) / span
   return body, upper, lower
-def candle_shape_ok(c: dict, direction: str, *, macro: bool) -> bool:
-  if not ((direction == "LONG" and is_bull(c)) or (direction == "SHORT" and is_bear(c))):
-    return False
-  r = ratios(c)
-  if r is None:
-    return False
-  body, upper, lower = r
-  eps = 1e-8
-  if macro:
-    return (body + eps >= FOUR_HOUR_BODY_MIN
-        and upper <= FOUR_HOUR_EACH_WICK_MAX + eps
-        and lower <= FOUR_HOUR_EACH_WICK_MAX + eps)
-  return (body + eps >= FIFTEEN_MIN_BODY_MIN
-      and upper <= FIFTEEN_MIN_EACH_WICK_MAX + eps
-      and lower <= FIFTEEN_MIN_EACH_WICK_MAX + eps
-      and upper + lower <= FIFTEEN_MIN_WICKS_SUM_MAX + eps)
 def average_true_range(candles: list[dict], count: int = ATR_PERIOD) -> Optional[float]:
   if len(candles) < count + 1:
     return None
@@ -165,14 +109,6 @@ def average_true_range(candles: list[dict], count: int = ATR_PERIOD) -> Optional
            abs(current["l"] - prev["c"])))
   value = sum(tr) / len(tr)
   return value if value > 0 else None
-def volume_ratio(history: list[dict], target_index: int) -> Optional[float]:
-  start = target_index - VOLUME_LOOKBACK
-  if start < 0:
-    return None
-  base = median(float(c["v"]) for c in history[start:target_index])
-  if base <= 0:
-    return None
-  return float(history[target_index]["v"]) / base
 def aggregate_closed(candles_15m: list[dict], period_ms: int) -> list[dict]:
   count = period_ms // FIFTEEN_MIN_MS
   groups: dict[int, list[dict]] = defaultdict(list)
@@ -191,191 +127,6 @@ def aggregate_closed(candles_15m: list[dict], period_ms: int) -> list[dict]:
       "c": bars[-1]["c"], "v": sum(b["v"] for b in bars),
     })
   return result
-def btc_regime(btc_15m: list[dict], close_time: int) -> str:
-  hourly = [b for b in aggregate_closed(btc_15m, ONE_HOUR_MS)
-       if b["t"] + ONE_HOUR_MS <= close_time]
-  if len(hourly) < BTC_STRUCTURE_HOURS:
-    return "UNKNOWN"
-  hourly = hourly[-BTC_STRUCTURE_HOURS:]
-  if any(hourly[i + 1]["t"] != hourly[i]["t"] + ONE_HOUR_MS
-     for i in range(len(hourly) - 1)):
-    return "UNKNOWN"
-  older, recent = hourly[:BTC_GROUP_SIZE], hourly[BTC_GROUP_SIZE:]
-  old_hi, old_lo = max(b["h"] for b in older), min(b["l"] for b in older)
-  new_hi, new_lo = max(b["h"] for b in recent), min(b["l"] for b in recent)
-  all_hi, all_lo = max(b["h"] for b in hourly), min(b["l"] for b in hourly)
-  if all_hi <= all_lo:
-    return "UNKNOWN"
-  last_close = recent[-1]["c"]
-  mid = (all_hi + all_lo) / 2.0
-  if new_hi > old_hi and new_lo > old_lo and last_close >= mid:
-    return "DIREZIONALE_RIALZISTA"
-  if new_hi < old_hi and new_lo < old_lo and last_close <= mid:
-    return "DIREZIONALE_RIBASSISTA"
-  if new_lo >= old_lo and last_close >= mid:
-    return "LATERALE_RIALZISTA"
-  if new_hi <= old_hi and last_close <= mid:
-    return "LATERALE_RIBASSISTA"
-  return "INCERTO"
-def btc_compatible(bias: str, direction: str, symbol: str) -> bool:
-  if symbol == "BTCUSDT":
-    return True
-  favorable = ({"DIREZIONALE_RIALZISTA", "LATERALE_RIALZISTA"} if direction == "LONG"
-        else {"DIREZIONALE_RIBASSISTA", "LATERALE_RIBASSISTA"})
-  return bias in favorable
-def btc_regime_15m(btc_bars: list[dict], close_time: int) -> str:
-  bars = [b for b in btc_bars if b["t"] + FIFTEEN_MIN_MS <= close_time]
-  if len(bars) < BTC_STRUCTURE_HOURS:
-    return "UNKNOWN"
-  bars = bars[-BTC_STRUCTURE_HOURS:]
-  if (bars[-1]["t"] + FIFTEEN_MIN_MS != close_time
-      or any(bars[i + 1]["t"] != bars[i]["t"] + FIFTEEN_MIN_MS
-         for i in range(len(bars) - 1))):
-    return "UNKNOWN"
-  older, recent = bars[:BTC_GROUP_SIZE], bars[BTC_GROUP_SIZE:]
-  old_hi, old_lo = max(b["h"] for b in older), min(b["l"] for b in older)
-  new_hi, new_lo = max(b["h"] for b in recent), min(b["l"] for b in recent)
-  all_hi, all_lo = max(b["h"] for b in bars), min(b["l"] for b in bars)
-  if all_hi <= all_lo:
-    return "UNKNOWN"
-  last_close = recent[-1]["c"]
-  mid = (all_hi + all_lo) / 2.0
-  if new_hi > old_hi and new_lo > old_lo and last_close >= mid:
-    return "DIREZIONALE_RIALZISTA"
-  if new_hi < old_hi and new_lo < old_lo and last_close <= mid:
-    return "DIREZIONALE_RIBASSISTA"
-  if new_lo >= old_lo and last_close >= mid:
-    return "LATERALE_RIALZISTA"
-  if new_hi <= old_hi and last_close <= mid:
-    return "LATERALE_RIBASSISTA"
-  return "INCERTO"
-def atr_wilder_last(candles: list[dict], period: int) -> Optional[float]:
-  if len(candles) < period:
-    return None
-  tr = [float(candles[0]["h"] - candles[0]["l"])]
-  for before, current in zip(candles[:-1], candles[1:]):
-    tr.append(max(current["h"] - current["l"],
-           abs(current["h"] - before["c"]),
-           abs(current["l"] - before["c"])))
-  average = sum(tr[:period]) / period
-  for item in tr[period:]:
-    average = (average * (period - 1) + item) / period
-  return average if average > 0 else None
-@dataclass
-class M15RetestSetup:
-  symbol: str
-  direction: str
-  level: float
-  breakout_close_ms: int
-  breakout_atr15: float
-  touched_at: int = 0
-def detect_m15_breakout(symbol: str, candles: list[dict]) -> Optional[M15RetestSetup]:
-  required = max(M15_BREAKOUT_BARS + 1, M15_VOLUME_LOOKBACK + 1,
-         M15_ATR_PERIOD + 1)
-  if symbol not in M15_SYMBOLS or len(candles) < required:
-    return None
-  bar = candles[-1]
-  previous_bars = candles[-(M15_BREAKOUT_BARS + 1):-1]
-  if (previous_bars[-1]["t"] + FIFTEEN_MIN_MS != bar["t"]
-      or any(previous_bars[i + 1]["t"] != previous_bars[i]["t"] + FIFTEEN_MIN_MS
-         for i in range(len(previous_bars) - 1))):
-    return None
-  top = max(c["h"] for c in previous_bars)
-  bottom = min(c["l"] for c in previous_bars)
-  if bar["c"] > top:
-    direction, level = "LONG", top
-  elif bar["c"] < bottom:
-    direction, level = "SHORT", bottom
-  else:
-    return None
-  atr = atr_wilder_last(candles, M15_ATR_PERIOD)
-  if atr is None:
-    return None
-  max_distance = M15_RETEST_MAX_EXCURSION_ATR * atr
-  if direction == "LONG" and bar["h"] > level + max_distance:
-    return None
-  if direction == "SHORT" and bar["l"] < level - max_distance:
-    return None
-  return M15RetestSetup(symbol, direction, level, bar["t"] + FIFTEEN_MIN_MS, atr)
-def m15_volume_ratio(history: list[dict], target_index: int) -> Optional[float]:
-  start = target_index - M15_VOLUME_LOOKBACK
-  if start < 0:
-    return None
-  base = median(float(c["v"]) for c in history[start:target_index])
-  if base <= 0:
-    return None
-  return float(history[target_index]["v"]) / base
-def m15_bounce_shape_ok(bar: dict, direction: str) -> bool:
-  if not ((direction == "LONG" and is_bull(bar)) or
-      (direction == "SHORT" and is_bear(bar))):
-    return False
-  parts = ratios(bar)
-  if parts is None:
-    return False
-  body, upper, lower = parts
-  eps = 1e-8
-  return (body + eps >= M15_BOUNCE_BODY_MIN
-      and upper <= M15_BOUNCE_EACH_WICK_MAX + eps
-      and lower <= M15_BOUNCE_EACH_WICK_MAX + eps)
-def m15_excursion_exceeded(setup: M15RetestSetup, candles: list[dict]) -> bool:
-  limit = setup.breakout_atr15 * M15_RETEST_MAX_EXCURSION_ATR
-  for bar in candles:
-    if bar["t"] < setup.breakout_close_ms:
-      continue
-    if setup.direction == "LONG" and bar["h"] > setup.level + limit:
-      return True
-    if setup.direction == "SHORT" and bar["l"] < setup.level - limit:
-      return True
-  return False
-def evaluate_m15_retest(setup: M15RetestSetup, candles: list[dict],
-            btc_bias: str) -> tuple[Optional[dict], bool]:
-  if not candles:
-    return None, False
-  bar = candles[-1]
-  close_time = bar["t"] + FIFTEEN_MIN_MS
-  if close_time <= setup.breakout_close_ms:
-    return None, False
-  if close_time - setup.breakout_close_ms > M15_RETEST_LIFETIME_BARS * FIFTEEN_MIN_MS:
-    return None, True
-  if m15_excursion_exceeded(setup, candles):
-    return None, True
-  ratio = m15_volume_ratio(candles, len(candles) - 1)
-  if ratio is None:
-    return None, False
-  direction, level = setup.direction, setup.level
-  if not setup.touched_at:
-    if touched_level(bar, level) and ratio < M15_RETEST_TOUCH_VOLUME_MAX:
-      setup.touched_at = bar["t"]
-    return None, False
-  if bar["t"] <= setup.touched_at:
-    return None, False
-  if not beyond_level(bar["c"], direction, level):
-    return None, False
-  if not m15_bounce_shape_ok(bar, direction):
-    return None, False
-  if ratio <= M15_RETEST_BOUNCE_VOLUME_MIN:
-    return None, False
-  favorable_btc = ({"DIREZIONALE_RIALZISTA", "LATERALE_RIALZISTA"}
-          if direction == "LONG" else
-          {"DIREZIONALE_RIBASSISTA", "LATERALE_RIBASSISTA"})
-  if btc_bias not in favorable_btc:
-    return None, False
-  atr = atr_wilder_last(candles, M15_ATR_PERIOD)
-  if atr is None:
-    return None, False
-  entry = float(bar["c"])
-  sign = 1 if direction == "LONG" else -1
-  sl = level - sign * M15_SL_BUFFER_ATR_MULTIPLIER * atr
-  targets = [entry * (1 + sign * p) for p in M15_TAKE_PROFITS_PERCENT]
-  return {
-    "symbol": setup.symbol, "direction": direction,
-    "mode": "BREAKOUT24 + RETEST", "timeframe": "M15",
-    "entry": entry, "sl": sl,
-    "tp1": targets[0], "tp2": targets[1], "tp3": targets[2],
-    "volume_ratio": ratio, "level": level,
-    "confirm_time": close_time, "breakout_time": setup.breakout_close_ms,
-    "atr15": atr, "btc": btc_bias,
-  }, True
 @dataclass
 class RejectionSetup:
   symbol: str
@@ -475,145 +226,6 @@ def evaluate_price_rejection(setup: RejectionSetup, candles: list[dict],
     "atr": setup.atr, "confirm_bars": count,
     "confirm_time": close_time, "rejection_time": setup.macro_close_ms,
   }
-@dataclass
-class Breakout:
-  symbol: str
-  direction: str
-  macro_open_ms: int
-  macro_close_ms: int
-  level: float
-  atr4h: float
-  sl: float
-  touched_at: int = 0
-  sent: bool = False
-  direct_valid: bool = True
-def detect_breakout(symbol: str, candles_15m: list[dict], close_time: int) -> Optional[Breakout]:
-  macro = aggregate_closed(candles_15m, FOUR_HOURS_MS)
-  if not macro or macro[-1]["t"] + FOUR_HOURS_MS != close_time:
-    return None
-  if len(macro) < max(FOUR_HOUR_LOOKBACK + 1, ATR_PERIOD + 2):
-    return None
-  last = macro[-1]
-  prior = macro[:-1]
-  atr = average_true_range(prior)
-  if atr is None:
-    return None
-  level_bars = prior[-FOUR_HOUR_LOOKBACK:]
-  top, bottom = max(x["h"] for x in level_bars), min(x["l"] for x in level_bars)
-  if last["c"] > top:
-    direction, level = "LONG", top
-  elif last["c"] < bottom:
-    direction, level = "SHORT", bottom
-  else:
-    return None
-  if not candle_shape_ok(last, direction, macro=True):
-    return None
-  sl = level - SL_BUFFER_ATR4H * atr if direction == "LONG" else level + SL_BUFFER_ATR4H * atr
-  return Breakout(symbol, direction, last["t"], close_time, level, atr, sl)
-def detect_breakout_1h(symbol: str, candles_15m: list[dict], close_time: int) -> Optional[Breakout]:
-  hourly = aggregate_closed(candles_15m, ONE_HOUR_MS)
-  if not hourly or hourly[-1]["t"] + ONE_HOUR_MS != close_time:
-    return None
-  if len(hourly) < max(ONE_HOUR_LOOKBACK + 1, ATR_PERIOD + 2):
-    return None
-  last, prior = hourly[-1], hourly[:-1]
-  atr = average_true_range(prior)
-  if atr is None:
-    return None
-  levels = prior[-ONE_HOUR_LOOKBACK:]
-  high, low = max(c["h"] for c in levels), min(c["l"] for c in levels)
-  if last["c"] > high:
-    direction, level = "LONG", high
-  elif last["c"] < low:
-    direction, level = "SHORT", low
-  else:
-    return None
-  if not candle_shape_ok(last, direction, macro=True):
-    return None
-  sl = (level - SL_BUFFER_ATR1H * atr if direction == "LONG"
-     else level + SL_BUFFER_ATR1H * atr)
-  return Breakout(symbol, direction, last["t"], close_time, level, atr, sl)
-def evaluate_entry_1h(setup: Breakout, candles: list[dict], btc_bias: str,
-           close_time: int) -> tuple[Optional[dict], bool]:
-  out, expired = evaluate_entry(setup, candles, btc_bias, close_time)
-  if out:
-    sign = 1 if out["direction"] == "LONG" else -1
-    entry = out["entry"]
-    out.update(timeframe="1H",
-         tp1=entry * (1 + sign * TAKE_PROFITS_1H_PERCENT[0]),
-         tp2=entry * (1 + sign * TAKE_PROFITS_1H_PERCENT[1]),
-         tp3=entry * (1 + sign * TAKE_PROFITS_1H_PERCENT[2]))
-  return out, expired
-def beyond_level(price: float, direction: str, level: float) -> bool:
-  return price > level if direction == "LONG" else price < level
-def touched_level(bar: dict, level: float) -> bool:
-  return bar["l"] <= level <= bar["h"]
-def invalidated(setup: Breakout, bar: dict) -> bool:
-  return (bar["c"] <= setup.sl if setup.direction == "LONG"
-      else bar["c"] >= setup.sl)
-def signal_levels(entry: float, sl: float, direction: str) -> tuple[float, float, float]:
-  sign = 1 if direction == "LONG" else -1
-  if (direction == "LONG" and not (sl < entry)) or (direction == "SHORT" and not (sl > entry)):
-    raise ValueError("Stop Loss non dalla parte corretta dell'Entry")
-  return tuple(entry * (1 + sign * value) for value in TAKE_PROFITS_PERCENT)
-def make_signal(setup: Breakout, bar: dict, mode: str, ratio: float, btc: str) -> dict:
-  entry = bar["c"]
-  targets = signal_levels(entry, setup.sl, setup.direction)
-  return {
-    "symbol": setup.symbol, "direction": setup.direction,
-    "mode": mode, "entry": entry, "sl": setup.sl,
-    "tp1": targets[0], "tp2": targets[1], "tp3": targets[2],
-    "volume_ratio": ratio, "btc": btc,
-    "level": setup.level, "confirm_time": bar["t"] + FIFTEEN_MIN_MS,
-    "breakout_time": setup.macro_close_ms,
-  }
-def retest_excursion_exceeded(setup: Breakout, candles: list[dict], close_time: int) -> bool:
-  limit = RETEST_MAX_EXCURSION_ATR4H * setup.atr4h
-  return any(
-    c["h"] > setup.level + limit if setup.direction == "LONG"
-    else c["l"] < setup.level - limit
-    for c in candles
-    if setup.macro_close_ms <= c["t"] < close_time
-  )
-def evaluate_entry(setup: Breakout, candles: list[dict], btc_bias: str,
-         close_time: int) -> tuple[Optional[dict], bool]:
-  if setup.sent or not candles or close_time <= setup.macro_close_ms:
-    return None, False
-  elapsed = close_time - setup.macro_close_ms
-  if elapsed > RETEST_LIFETIME_MS:
-    return None, True
-  bar = candles[-1]
-  if bar["t"] + FIFTEEN_MIN_MS != close_time:
-    return None, False
-  if invalidated(setup, bar):
-    return None, True
-  direct_window = elapsed <= DIRECT_LIFETIME_MS
-  retest_valid = not retest_excursion_exceeded(setup, candles, close_time)
-  if (not retest_valid and (setup.touched_at or not direct_window)):
-    return None, True
-  ratio = volume_ratio(candles, len(candles) - 1)
-  if ratio is None:
-    return None, False
-  direction, level = setup.direction, setup.level
-  closed_beyond = beyond_level(bar["c"], direction, level)
-  if not closed_beyond:
-    setup.direct_valid = False
-  if (direction == "LONG" and setup.sl >= bar["c"]) or (direction == "SHORT" and setup.sl <= bar["c"]):
-    return None, False
-  strong = closed_beyond and candle_shape_ok(bar, direction, macro=False)
-  if setup.touched_at:
-    if (close_time > setup.touched_at + FIFTEEN_MIN_MS and strong
-        and ratio > RETEST_BOUNCE_VOLUME_MIN
-        and btc_compatible(btc_bias, direction, setup.symbol)):
-      return make_signal(setup, bar, "RETEST", ratio, btc_bias), False
-    return None, False
-  if retest_valid and touched_level(bar, level) and ratio < RETEST_TOUCH_VOLUME_MAX:
-    setup.touched_at = bar["t"]
-    return None, False
-  if (direct_window and setup.direct_valid and strong and ratio >= DIRECT_VOLUME_MIN
-      and btc_compatible(btc_bias, direction, setup.symbol)):
-    return make_signal(setup, bar, "BREAKOUT DIRETTO", ratio, btc_bias), False
-  return None, False
 def load_state() -> dict:
   try:
     data = json.loads(STATE_PATH.read_text(encoding="utf-8"))
@@ -671,34 +283,7 @@ def format_signal(s: dict) -> str:
       f"Orario: {when} (Roma)\n"
       "SOLO SEGNALE - nessun ordine automatico"
     )
-  if tf == "M15":
-    return (
-      f"{emoji} {s['direction']} | {sym} | M15 | {s['mode']}\n\n"
-      f"Entry: {price_string(s['entry'])}\n"
-      f"Stop Loss: {price_string(s['sl'])} (livello rotto +/- 1 ATR15)\n"
-      f"TP1: {price_string(s['tp1'])} (+/-0.40%)\n"
-      f"TP2: {price_string(s['tp2'])} (+/-0.70%)\n"
-      f"TP3: {price_string(s['tp3'])} (+/-1.00%)\n\n"
-      f"Volume rimbalzo / mediana20: {s['volume_ratio']:.2f}x\n"
-      f"Livello M15: {price_string(s['level'])}\n"
-      f"BTC 15m: {s['btc'].replace('_', ' ').lower()}\n"
-      f"Orario: {when} (Roma)\n"
-      "SOLO SEGNALE - nessun ordine automatico"
-    )
-  labels = ("0.50", "1.00", "1.50") if tf == "1H" else ("2", "4", "6")
-  return (
-    f"{emoji} {s['direction']} | {sym} | {tf} | {s['mode']}\n\n"
-    f"Entry: {price_string(s['entry'])}\n"
-    f"Stop Loss: {price_string(s['sl'])}\n"
-    f"TP1: {price_string(s['tp1'])} (+/-{labels[0]}%)\n"
-    f"TP2: {price_string(s['tp2'])} (+/-{labels[1]}%)\n"
-    f"TP3: {price_string(s['tp3'])} (+/-{labels[2]}%)\n\n"
-    f"Volume 15m: {s['volume_ratio']:.2f}x\n"
-    f"Livello {tf}: {price_string(s['level'])}\n"
-    f"BTC 1H: {s['btc'].replace('_', ' ').lower()}\n"
-    f"Orario: {when} (Roma)\n"
-    "SOLO SEGNALE - nessun ordine automatico"
-  )
+  raise ValueError("Modalita non supportata: solo PRICE REJECTION")
 class BinanceREST:
   def __init__(self) -> None:
     self.lock = threading.Lock()
@@ -748,14 +333,10 @@ class SignalEngine:
     self.active_symbols: list[str] = []
     self.bars: dict[str, dict[int, dict]] = {}
     self.last_processed: dict[str, int] = {}
-    self.last_macro_checked: dict[str, int] = {}
-    self.last_hour_checked: dict[str, int] = {}
     self.checked_1h: dict[str, int] = {}
     self.checked_15m: dict[str, int] = {}
     self.checked_4h: dict[str, int] = {}
     self.scan_errors = 0
-    self.setups: dict[str, Breakout] = {}
-    self.setups_1h: dict[str, Breakout] = {}
     self.pending: dict[str, tuple[int, float, float]] = {}
     self.events: queue.Queue[tuple[str, dict]] = queue.Queue(maxsize=4096)
     self.state = load_state()
@@ -775,28 +356,10 @@ class SignalEngine:
             destination[key] = setup
         except (TypeError, ValueError):
           log.warning("Stato PRICE REJECTION non valido: %s", key)
-    self.m15_setups: dict[str, M15RetestSetup] = {}
-    saved_m15_setups = self.state.get("m15_setups", {})
-    if self.state.get("m15_setup_strategy_version") != M15_SETUP_STRATEGY_VERSION:
-      if saved_m15_setups:
-        log.info("Nuova strategia M15: annullati %d setup della configurazione precedente",
-            len(saved_m15_setups))
-      saved_m15_setups = {}
-    for sym, raw_setup in saved_m15_setups.items():
-      try:
-        if sym in M15_SYMBOLS and isinstance(raw_setup, dict):
-          setup = M15RetestSetup(**raw_setup)
-          if setup.symbol == sym:
-            self.m15_setups[sym] = setup
-      except (TypeError, ValueError):
-        log.warning("Setup M15 salvato non valido per %s: ignorato", sym)
     self.sent = set(self.state.get("sent", []))
     self.sent_slots: set[str] = set(self.state.get("sent_slots", []))
-    self.m15_last_signal_bar: dict[str, int] = {
-      str(k): int(v) for k, v in self.state.get("m15_last_signal_bar", {}).items()
-    }
     self.outbox: dict[str, dict] = dict(self.state.get("outbox", {}))
-    rank = {"4H": 0, "1H": 1, "M15": 2}
+    rank = {"4H": 0, "1H": 1}
     selected: dict[str, tuple[str, dict]] = {}
     for old_key, payload in self.outbox.items():
       if not isinstance(payload, dict):
@@ -804,7 +367,7 @@ class SignalEngine:
       tf = payload.get("timeframe", "4H")
       if tf not in rank or not {"symbol", "confirm_time"}.issubset(payload):
         continue
-      if tf == "M15" and payload.get("mode") != "BREAKOUT24 + RETEST":
+      if payload.get("mode") != REJECTION_MODE:
         continue
       slot = f"{payload['confirm_time']}:{payload['symbol']}"
       prior = selected.get(slot)
@@ -812,26 +375,22 @@ class SignalEngine:
         selected[slot] = (old_key, payload)
     cleaned = {key: data for key, data in selected.values()}
     if len(cleaned) < len(self.outbox):
-      log.info("Coda ripulita: %d segnali duplicati/1H-4C/M15 non ammessi rimossi",
+      log.info("Coda ripulita: %d segnali duplicati/non PRICE REJECTION rimossi",
           len(self.outbox) - len(cleaned))
     self.outbox = cleaned
     self.sent_slots.update(selected)
     self.ws_last_message = 0.0
     self.ws = None
     self.last_recovery = defaultdict(float)
+    if len(cleaned) < len(self.state.get("outbox", {})) or any(
+        field in self.state for field in ("m15_last_signal_bar", "m15_setup_strategy_version", "m15_setups")):
+      self.persist()
   def persist(self) -> None:
     recent = sorted(self.sent)[-5000:]
     self.state["sent"] = recent
     self.state["sent_slots"] = sorted(self.sent_slots)[-5000:]
-    self.state["m15_last_signal_bar"] = self.m15_last_signal_bar
-    self.state["m15_setup_strategy_version"] = M15_SETUP_STRATEGY_VERSION
-    self.state["m15_setups"] = {
-      sym: {
-        "symbol": setup.symbol, "direction": setup.direction,
-        "level": setup.level, "breakout_close_ms": setup.breakout_close_ms,
-        "breakout_atr15": setup.breakout_atr15, "touched_at": setup.touched_at,
-      } for sym, setup in self.m15_setups.items()
-    }
+    for field in ("m15_last_signal_bar", "m15_setup_strategy_version", "m15_setups"):
+      self.state.pop(field, None)
     self.state["rejection_setups"] = {k: asdict(v) for k, v in self.rejection_setups.items()}
     self.state["rejection_sent"] = {k: asdict(v) for k, v in self.rejection_sent.items()}
     self.state["outbox"] = self.outbox
@@ -855,24 +414,19 @@ class SignalEngine:
     missing = [s for s in SYMBOLS if s not in tradable]
     if missing:
       log.warning("NON disponibili su Binance futures USDT: %s", ", ".join(missing))
-    if "BTCUSDT" not in self.active_symbols:
-      raise RuntimeError("BTCUSDT non disponibile: impossibile applicare filtro BTC1H")
+    if not self.active_symbols:
+      raise RuntimeError("Nessuna coppia Binance futures disponibile")
     log.info("Avvio raccolta dati: %s/%s coppie disponibili", len(self.active_symbols), len(SYMBOLS))
     for index, sym in enumerate(self.active_symbols, 1):
       try:
         loaded = self.rest.recent_bars(sym, REST_HISTORY_LIMIT)
-        if len(loaded) < 265:
-          log.warning("Dati insufficienti per %s: %s barre", sym, len(loaded))
+        if len(aggregate_closed(loaded, FOUR_HOURS_MS)) < max(
+            REJECTION_LOOKBACK_4H, REJECTION_ATR_PERIOD + 1, 20) + 1:
+          log.warning("Storico 4H insufficiente per PRICE REJECTION %s: %s barre M15", sym, len(loaded))
         with self.lock:
           self.bars[sym] = {bar["t"]: bar for bar in loaded[-HISTORY_LIMIT:]}
           if loaded:
             self.last_processed[sym] = loaded[-1]["t"]
-            four = aggregate_closed(loaded, FOUR_HOURS_MS)
-            if four:
-              self.last_macro_checked[sym] = four[-1]["t"] + FOUR_HOURS_MS
-            hourly = aggregate_closed(loaded, ONE_HOUR_MS)
-            if hourly:
-              self.last_hour_checked[sym] = hourly[-1]["t"] + ONE_HOUR_MS
       except Exception as exc:
         log.error("Inizializzazione %s fallita: %s", sym, exc)
         with self.lock:
@@ -881,25 +435,15 @@ class SignalEngine:
         log.info("Storico pronto per %d/%d coppie", index, len(self.active_symbols))
     status = (
       f"🟢 {BOT_NAME} V{BOT_VERSION} AVVIATO [SIMULAZIONE]\n"
-      f"{len(self.active_symbols)}/{len(SYMBOLS)} crypto USDT perpetual | 4H: rottura su 6 candele (24h)\n"
-      "15m DIRETTO volume >=1.50x | RETEST tocco <1.00x + ripartenza >1.00x\n"
-      "DIRETTO max 4 candele 15m (1h) | RETEST max 32 candele 15m (8h)\n"
-      "RETEST annullato se il prezzo avanza oltre 1.00 ATR4H dal livello rotto\n"
-      "BTC1H favorevole/laterale | SL livello 4H +/-1.00 ATR4H\n"
-      "4H TP fissi 2% / 4% / 6% dall'Entry | nessun ordine automatico\n"
-      "1H: breakout 48 candele 1H (48h), conferma 15m | SL livello +/-1.00 ATR1H\n"
-      "1H TP dall'Entry: 0.50% / 1.00% / 1.50% | DIRETTO 1h, RETEST 8h\n"
-      "M15 10 crypto (BTC/ETH/SOL/BNB/XRP/LINK/AVAX/LTC/ADA/DOGE): breakout delle 24 M15; SOLO RETEST entro 4h\n"
-      "M15 RETEST: tocco <1.00x, rimbalzo >1.00x mediana20; corpo >=60%, wick <=20% per lato\n"
-      "M15 BTC15m concorde, escursione max 1 ATR15, SL livello rotto +/- 1 ATR15\n"
-      "M15 TP 0.40% / 0.70% / 1.00%, cooldown 8 barre per direzione\n"
+      f"{len(self.active_symbols)}/{len(SYMBOLS)} crypto USDT perpetual | SOLO PRICE REJECTION 4H/1H\n"
       "PRICE REJECTION 4H: wick rifiuto >=2x corpo; opposta <=5% range; livello 24h (6 barre)\n"
       "PRICE REJECTION 1H: wick rifiuto >=3x corpo; opposta <=5% range; livello 24h (24 barre)\n"
+      "REJECTION volume macro >=1.20x mediana delle 20 candele precedenti dello stesso timeframe\n"
       "REJECTION SHORT macro verde / LONG macro rossa; conferma M15 4H=2 consecutive, 1H=1; max 4 M15\n"
       "REJECTION: solo colore direzionale M15; no filtri volume/corpo/wick/BTC o breakout M15\n"
       "REJECTION SL estremo wick +/-1 ATR14 macro; TP 0.50% / 1.00% / 1.50% dall'Entry\n"
       "REJECTION ANTIDUPLICATI: 4H prioritario su 1H dello stesso episodio; no ripetizione se 1H gia' accodato\n"
-      "ANTIDUPLICATI: 4H > 1H > M15, una notifica per coppia e chiusura 15m"
+      "ANTIDUPLICATI: 4H > 1H, una notifica per coppia e chiusura 15m"
     )
     log.info("%s", status)
   def recent(self, symbol: str) -> list[dict]:
@@ -1003,87 +547,6 @@ class SignalEngine:
     with self.lock:
       self.merge(sym, [bar])
     self.schedule(sym, bar["t"])
-  def process(self, symbol: str, bar_t: int) -> bool:
-    close_t = bar_t + FIFTEEN_MIN_MS
-    with self.lock:
-      history = self.recent(symbol)
-      btc = self.recent("BTCUSDT")
-      if not history or history[-1]["t"] != bar_t:
-        return True
-      target_btc_hour_end = (close_t // ONE_HOUR_MS) * ONE_HOUR_MS
-      btc_hourly = aggregate_closed(btc, ONE_HOUR_MS)
-      if (symbol != "BTCUSDT" and
-          (not btc_hourly or btc_hourly[-1]["t"] + ONE_HOUR_MS < target_btc_hour_end)):
-        return False
-      bias = btc_regime(btc, close_t)
-      self.checked_15m[symbol] = bar_t
-      setup = self.setups.get(symbol)
-      if setup and close_t - setup.macro_close_ms > RETEST_LIFETIME_MS:
-        self.setups.pop(symbol, None)
-        setup = None
-      if close_t % FOUR_HOURS_MS == 0 and self.last_macro_checked.get(symbol) != close_t:
-        self.last_macro_checked[symbol] = close_t
-        candidate = detect_breakout(symbol, history, close_t)
-        self.checked_4h[symbol] = close_t
-        if candidate and not setup:
-          self.setups[symbol] = candidate
-          setup = candidate
-          log.info("BREAKOUT 4H %s %s, livello %s", symbol,
-              candidate.direction, price_string(candidate.level))
-      if not setup:
-        return True
-      dedup_key = f"{symbol}:{setup.macro_close_ms}"
-      if dedup_key in self.sent:
-        self.setups.pop(symbol, None)
-        return True
-      out, expired = evaluate_entry(setup, history, bias, close_t)
-      if expired:
-        self.setups.pop(symbol, None)
-        return True
-      if out:
-        accepted = self.enqueue_unique(dedup_key, out)
-        self.setups.pop(symbol, None)
-        if accepted:
-          log.info("SEGNALE IN CODA %s %s %s: volume %.2fx BTC %s",
-              symbol, out["direction"], out["mode"], out["volume_ratio"], out["btc"])
-      return True
-  def process_1h(self, symbol: str, bar_t: int) -> None:
-    close_t = bar_t + FIFTEEN_MIN_MS
-    with self.lock:
-      history = self.recent(symbol)
-      if not history or history[-1]["t"] != bar_t:
-        return
-      setup = self.setups_1h.get(symbol)
-      if setup and close_t - setup.macro_close_ms > RETEST_LIFETIME_MS:
-        self.setups_1h.pop(symbol, None)
-        setup = None
-      if close_t % ONE_HOUR_MS == 0 and self.last_hour_checked.get(symbol) != close_t:
-        self.last_hour_checked[symbol] = close_t
-        candidate = detect_breakout_1h(symbol, history, close_t)
-        self.checked_1h[symbol] = close_t
-        if candidate and not setup:
-          self.setups_1h[symbol] = candidate
-          setup = candidate
-          log.info("BREAKOUT 1H %s %s livello %s (48h)", symbol,
-              candidate.direction, price_string(candidate.level))
-      if not setup:
-        return
-      key = f"1H:{symbol}:{setup.macro_close_ms}"
-      if key in self.sent:
-        self.setups_1h.pop(symbol, None)
-        return
-      btc = self.recent("BTCUSDT")
-      bias = btc_regime(btc, close_t)
-      out, expired = evaluate_entry_1h(setup, history, bias, close_t)
-      if expired:
-        self.setups_1h.pop(symbol, None)
-        return
-      if out:
-        accepted = self.enqueue_unique(key, out)
-        self.setups_1h.pop(symbol, None)
-        if accepted:
-          log.info("SEGNALE 1H IN CODA %s %s %s volume %.2fx BTC %s",
-              symbol, out["direction"], out["mode"], out["volume_ratio"], out["btc"])
   def process_rejection(self, symbol: str, bar_t: int, timeframe: str) -> None:
     close_t = bar_t + FIFTEEN_MIN_MS
     window = REJECTION_MAX_CONFIRM_BARS * FIFTEEN_MIN_MS
@@ -1146,62 +609,6 @@ class SignalEngine:
               " (priorita' 4H)" if blocked else "")
       if changed:
         self.persist()
-  def process_m15(self, symbol: str, bar_t: int) -> bool:
-    if symbol not in M15_SYMBOLS:
-      return True
-    close_t = bar_t + FIFTEEN_MIN_MS
-    with self.lock:
-      history = self.recent(symbol)
-      if not history or history[-1]["t"] != bar_t:
-        return True
-      setup = self.m15_setups.get(symbol)
-      if setup and close_t - setup.breakout_close_ms > M15_RETEST_LIFETIME_BARS * FIFTEEN_MIN_MS:
-        self.m15_setups.pop(symbol, None)
-        self.persist()
-        log.info("M15 RETEST SCADUTO %s", symbol)
-        setup = None
-      if setup is None:
-        candidate = detect_m15_breakout(symbol, history)
-        if candidate:
-          self.m15_setups[symbol] = candidate
-          setup = candidate
-          self.persist()
-          log.info("M15 BREAKOUT %s %s livello %s | SOLO RETEST",
-              symbol, candidate.direction, price_string(candidate.level))
-      btc_bars = self.recent("BTCUSDT")
-      if not btc_bars or btc_bars[-1]["t"] != bar_t:
-        return False
-      bias = btc_regime_15m(btc_bars, close_t)
-      if bias == "UNKNOWN":
-        return False
-      if setup is not None and close_t > setup.breakout_close_ms:
-        previous_touch = setup.touched_at
-        out, expired = evaluate_m15_retest(setup, history, bias)
-        if expired:
-          self.m15_setups.pop(symbol, None)
-          self.persist()
-          setup = None
-          if out is None:
-            log.info("M15 RETEST ANNULLATO %s (scadenza/escursione)", symbol)
-        elif setup.touched_at != previous_touch:
-          self.persist()
-          log.info("M15 RETEST TOCCO %s %s livello %s",
-              symbol, setup.direction, price_string(setup.level))
-        if out is not None:
-          self.m15_setups.pop(symbol, None)
-          self.persist()
-          cooldown_key = f"{symbol}:{out['direction']}"
-          prior_bar = self.m15_last_signal_bar.get(cooldown_key)
-          if prior_bar is not None and (bar_t - prior_bar) < M15_COOLDOWN_BARS * FIFTEEN_MIN_MS:
-            return True
-          key = f"M15:{symbol}:{close_t}"
-          if self.enqueue_unique(key, out):
-            self.m15_last_signal_bar[cooldown_key] = bar_t
-            self.persist()
-            log.info("SEGNALE M15 IN CODA %s %s RETEST volume %.2fx BTC15 %s",
-                symbol, out["direction"], out["volume_ratio"], bias)
-          return True
-      return True
   def telegram_loop(self) -> None:
     while self.running.is_set():
       with self.lock:
@@ -1236,17 +643,19 @@ class SignalEngine:
             self.pending.pop(sym, None)
           continue
         try:
-          finished = self.process(sym, bar_t)
-          if finished:
-            self.process_rejection(sym, bar_t, "4H")
-            self.process_1h(sym, bar_t)
-            self.process_rejection(sym, bar_t, "1H")
-            if not self.process_m15(sym, bar_t):
-              finished = False
-          elif time.monotonic() >= deadline:
-            self.process_rejection(sym, bar_t, "4H")
-            self.process_rejection(sym, bar_t, "1H")
-            self.process_m15(sym, bar_t)
+          # I due rami PRICE REJECTION non dipendono dai dati BTC.
+          self.process_rejection(sym, bar_t, "4H")
+          self.process_rejection(sym, bar_t, "1H")
+          with self.lock:
+            history = self.recent(sym)
+            if history and history[-1]["t"] == bar_t:
+              close_t = bar_t + FIFTEEN_MIN_MS
+              self.checked_15m[sym] = bar_t
+              if close_t % FOUR_HOURS_MS == 0:
+                self.checked_4h[sym] = close_t
+              if close_t % ONE_HOUR_MS == 0:
+                self.checked_1h[sym] = close_t
+          finished = True
         except Exception:
           self.scan_errors += 1
           self.checked_15m.pop(sym, None)
@@ -1268,14 +677,13 @@ class SignalEngine:
           feed = sum(bar_t in self.bars.get(s, {}) for s in self.active_symbols)
           checked = sum(self.checked_15m.get(s) == bar_t for s in self.active_symbols)
           checked_4h = sum(self.checked_4h.get(s) == hour4_end for s in self.active_symbols)
-          log.info("SCAN 15m | feed %d/%d | analizzate %d/%d | 4H ultima chiusura %d/%d | errori %d | pending %d | setup 4H %d | WS %.1fs fa",
+          log.info("SCAN 15m | feed %d/%d | analizzate %d/%d | 4H ultima chiusura %d/%d | errori %d | pending %d | WS %.1fs fa",
               feed, total, checked, total, checked_4h, total,
-              self.scan_errors, len(self.pending), len(self.setups),
+              self.scan_errors, len(self.pending),
               time.monotonic() - self.ws_last_message if self.ws_last_message else -1)
           hour_end = (now_ms() // ONE_HOUR_MS) * ONE_HOUR_MS
           checked_1h = sum(self.checked_1h.get(s) == hour_end for s in self.active_symbols)
-          log.info("SCAN 1H | controllate %d/%d | setup 1H %d | M15 10 crypto, setup retest %d",
-              checked_1h, total, len(self.setups_1h), len(self.m15_setups))
+          log.info("SCAN 1H | controllate %d/%d", checked_1h, total)
           log.info("SCAN PRICE REJECTION | setup 4H %d | setup 1H %d",
               sum(s.timeframe == "4H" for s in self.rejection_setups.values()),
               sum(s.timeframe == "1H" for s in self.rejection_setups.values()))
@@ -1299,7 +707,7 @@ class SignalEngine:
     sender.start()
     self.event_loop()
 def main() -> None:
-  log.info("AVVIO %s V%s: 60 crypto; 4H + 1H-48h + M15(10) + PRICE REJECTION 4H/1H; scan EVENT-DRIVEN; BTC1H macro breakout",
+  log.info("AVVIO %s V%s: 60 crypto; SOLO PRICE REJECTION 4H/1H; scan EVENT-DRIVEN",
       BOT_NAME, BOT_VERSION)
   if not TOKEN or not CHAT_ID:
     raise RuntimeError("Imposta TELEGRAM_BOT_TOKEN e TELEGRAM_CHAT_ID nelle Variables di Railway")
