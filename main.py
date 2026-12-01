@@ -45,6 +45,7 @@ REJECTION_WICK_BODY_4H = 2.0
 REJECTION_WICK_BODY_1H = 3.0
 REJECTION_OPPOSITE_WICK_MAX = 0.05
 REJECTION_VOLUME_MIN = 1.10
+REJECTION_CONFIG_B_ENABLED = True
 REJECTION_CONFIRM_BARS_4H = 2
 REJECTION_CONFIRM_BARS_1H = 1
 REJECTION_MAX_CONFIRM_BARS = 4
@@ -138,6 +139,7 @@ class RejectionSetup:
   rejection_price: float
   atr: float
   sl: float
+  config_b: bool = False
   @property
   def key(self) -> str:
     return f"REJECTION:{self.timeframe}:{self.symbol}:{self.macro_close_ms}"
@@ -176,12 +178,23 @@ def detect_price_rejection(symbol: str, candles: list[dict], close_time: int,
   top = max(b["h"] for b in levels)
   bottom = min(b["l"] for b in levels)
   eps = 1e-8
+  config_b = False
   if (is_bull(bar) and upper + eps >= wick_multiple * body
       and lower <= REJECTION_OPPOSITE_WICK_MAX + eps and bar["h"] >= top):
     direction, level, extreme = "SHORT", top, float(bar["h"])
   elif (is_bear(bar) and lower + eps >= wick_multiple * body
      and upper <= REJECTION_OPPOSITE_WICK_MAX + eps and bar["l"] <= bottom):
     direction, level, extreme = "LONG", bottom, float(bar["l"])
+  elif (REJECTION_CONFIG_B_ENABLED and is_bear(bar)
+      and upper + eps >= wick_multiple * body
+      and lower <= REJECTION_OPPOSITE_WICK_MAX + eps and bar["h"] >= top):
+    direction, level, extreme = "SHORT", top, float(bar["h"])
+    config_b = True
+  elif (REJECTION_CONFIG_B_ENABLED and is_bull(bar)
+      and lower + eps >= wick_multiple * body
+      and upper <= REJECTION_OPPOSITE_WICK_MAX + eps and bar["l"] <= bottom):
+    direction, level, extreme = "LONG", bottom, float(bar["l"])
+    config_b = True
   else:
     return None
   atr = average_true_range(prior, REJECTION_ATR_PERIOD)
@@ -191,7 +204,7 @@ def detect_price_rejection(symbol: str, candles: list[dict], close_time: int,
   if sl <= 0:
     return None
   return RejectionSetup(symbol, direction, timeframe, bar["t"], close_time,
-             level, extreme, atr, sl)
+             level, extreme, atr, sl, config_b=config_b)
 def rejection_same_episode(a: RejectionSetup, b: RejectionSetup) -> bool:
   window = REJECTION_MAX_CONFIRM_BARS * FIFTEEN_MIN_MS
   return (a.symbol == b.symbol and a.direction == b.direction
@@ -200,6 +213,8 @@ def rejection_same_episode(a: RejectionSetup, b: RejectionSetup) -> bool:
       and b.macro_open_ms < a.macro_close_ms + window)
 def evaluate_price_rejection(setup: RejectionSetup, candles: list[dict],
               close_time: int) -> Optional[dict]:
+  if setup.config_b and not REJECTION_CONFIG_B_ENABLED:
+    return None
   elapsed = close_time - setup.macro_close_ms
   if not (0 < elapsed <= REJECTION_MAX_CONFIRM_BARS * FIFTEEN_MIN_MS):
     return None
@@ -217,7 +232,7 @@ def evaluate_price_rejection(setup: RejectionSetup, candles: list[dict],
   if entry <= 0 or sign * (entry - setup.sl) <= 0:
     return None
   targets = [entry * (1 + sign * p) for p in REJECTION_TAKE_PROFITS_PERCENT]
-  return {
+  payload = {
     "symbol": setup.symbol, "direction": setup.direction,
     "timeframe": setup.timeframe, "mode": REJECTION_MODE,
     "entry": entry, "sl": setup.sl,
@@ -226,6 +241,9 @@ def evaluate_price_rejection(setup: RejectionSetup, candles: list[dict],
     "atr": setup.atr, "confirm_bars": count,
     "confirm_time": close_time, "rejection_time": setup.macro_close_ms,
   }
+  if setup.config_b:
+    payload["config_b"] = True
+  return payload
 def load_state() -> dict:
   try:
     data = json.loads(STATE_PATH.read_text(encoding="utf-8"))
@@ -271,7 +289,8 @@ def format_signal(s: dict) -> str:
   tf = s.get("timeframe", "4H")
   if s.get("mode") == REJECTION_MODE:
     return (
-      f"{emoji} {s['direction']} | {sym} | {tf}\n\n"
+      ("CONFIG B\n\n" if s.get("config_b", False) else "")
+      + f"{emoji} {s['direction']} | {sym} | {tf}\n\n"
       f"Entry: {price_string(s['entry'])}\n"
       f"Stop Loss: {price_string(s['sl'])}\n"
       f"TP1: {price_string(s['tp1'])}\n"
@@ -339,6 +358,7 @@ class SignalEngine:
     self.state = load_state()
     self.rejection_setups: dict[str, RejectionSetup] = {}
     self.rejection_sent: dict[str, RejectionSetup] = {}
+    removed_disabled_b = False
     for field, destination in (("rejection_setups", self.rejection_setups),
                  ("rejection_sent", self.rejection_sent)):
       raw = self.state.get(field, {})
@@ -347,6 +367,9 @@ class SignalEngine:
       for key, value in raw.items():
         try:
           setup = RejectionSetup(**value)
+          if field == "rejection_setups" and setup.config_b and not REJECTION_CONFIG_B_ENABLED:
+            removed_disabled_b = True
+            continue
           if (setup.key == key and setup.symbol in SYMBOLS
               and setup.timeframe in {"4H", "1H"}
               and setup.direction in {"LONG", "SHORT"}):
@@ -366,6 +389,8 @@ class SignalEngine:
         continue
       if payload.get("mode") != REJECTION_MODE:
         continue
+      if payload.get("config_b", False) and not REJECTION_CONFIG_B_ENABLED:
+        continue
       slot = f"{payload['confirm_time']}:{payload['symbol']}"
       prior = selected.get(slot)
       if prior is None or rank[tf] < rank[prior[1].get("timeframe", "4H")]:
@@ -379,7 +404,7 @@ class SignalEngine:
     self.ws_last_message = 0.0
     self.ws = None
     self.last_recovery = defaultdict(float)
-    if len(cleaned) < len(self.state.get("outbox", {})) or any(
+    if removed_disabled_b or len(cleaned) < len(self.state.get("outbox", {})) or any(
         field in self.state for field in ("m15_last_signal_bar", "m15_setup_strategy_version", "m15_setups")):
       self.persist()
   def persist(self) -> None:
@@ -435,8 +460,9 @@ class SignalEngine:
       f"{len(self.active_symbols)}/{len(SYMBOLS)} crypto USDT perpetual | SOLO PRICE REJECTION 4H/1H\n"
       "PRICE REJECTION 4H: wick rifiuto >=2x corpo; opposta <=5% range; livello 24h (6 barre)\n"
       "PRICE REJECTION 1H: wick rifiuto >=3x corpo; opposta <=5% range; livello 24h (24 barre)\n"
-      "REJECTION volume macro >=1.20x mediana delle 20 candele precedenti dello stesso timeframe\n"
+      f"REJECTION volume macro >={REJECTION_VOLUME_MIN:.2f}x mediana delle 20 candele precedenti dello stesso timeframe\n"
       "REJECTION SHORT macro verde / LONG macro rossa; conferma M15 4H=2 consecutive, 1H=1; max 4 M15\n"
+      f"CONFIG B {'ATTIVA' if REJECTION_CONFIG_B_ENABLED else 'DISATTIVA'}: SHORT macro rossa / LONG macro verde; stessi filtri\n"
       "REJECTION: solo colore direzionale M15; no filtri volume/corpo/wick/BTC o breakout M15\n"
       "REJECTION SL estremo wick +/-1 ATR14 macro; TP 0.50% / 1.00% / 1.50% dall'Entry\n"
       "REJECTION ANTIDUPLICATI: 4H prioritario su 1H dello stesso episodio; no ripetizione se 1H gia' accodato\n"
@@ -571,9 +597,9 @@ class SignalEngine:
                   for sent in self.rejection_sent.values())):
           self.rejection_setups[candidate.key] = candidate
           changed = True
-          log.info("PRICE REJECTION SETUP %s %s %s livello24h %s estremo %s",
+          log.info("PRICE REJECTION SETUP %s %s %s livello24h %s estremo %s%s",
               timeframe, symbol, candidate.direction, price_string(candidate.level),
-              price_string(candidate.rejection_price))
+              price_string(candidate.rejection_price), " CONFIG B" if candidate.config_b else "")
       for key, setup in list(self.rejection_setups.items()):
         if setup.symbol != symbol or setup.timeframe != timeframe:
           continue
@@ -595,8 +621,8 @@ class SignalEngine:
           changed = True
           self.rejection_sent[key] = setup
           if self.enqueue_unique(key, out):
-            log.info("SEGNALE PRICE REJECTION %s IN CODA %s %s conferma %d M15",
-                timeframe, symbol, setup.direction, out["confirm_bars"])
+            log.info("SEGNALE PRICE REJECTION %s IN CODA %s %s conferma %d M15%s",
+                timeframe, symbol, setup.direction, out["confirm_bars"], " CONFIG B" if setup.config_b else "")
           else:
             self.rejection_sent.pop(key, None)
         elif close_t == setup.macro_close_ms + window:
