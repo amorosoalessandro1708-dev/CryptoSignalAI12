@@ -50,7 +50,11 @@ REJECTION_CONFIG_B_MAX_PRIOR_4H = 2
 REJECTION_CONFIG_B_MAX_PRIOR_1H = 3
 REJECTION_CONFIG_B_MIN_IMPULSE_ATR = 1.0
 REJECTION_CONFIG_B_MIN_WICK_ATR = 0.50
-REJECTION_CONFIG_B_RULES_VERSION = "OPPOSITE_IMPULSE_ATR_LOCAL_V2"
+REJECTION_CONFIG_B_MIN_PREV_BODY_RATIO = 0.50
+REJECTION_CONFIG_B_RECOVERY_LOOKBACK = 3
+REJECTION_CONFIG_B_LONG_BODY_ATR = 1.0
+REJECTION_CONFIG_B_RECOVERY_RATIO = 0.50
+REJECTION_CONFIG_B_RULES_VERSION = "OPPOSITE_IMPULSE_ATR_LOCAL_RECOVERY_V3"
 REJECTION_CONFIRM_BARS_4H = 2
 REJECTION_CONFIRM_BARS_1H = 1
 REJECTION_MAX_CONFIRM_BARS = 4
@@ -165,6 +169,25 @@ def config_b_impulse(prior: list[dict], direction: str, timeframe: str,
           else max(b["h"] for b in sequence))
   return None
 
+def config_b_body_recovery(bar: dict, prior: list[dict], direction: str,
+               atr: float) -> bool:
+  # Solo B: corpo minimo rispetto all'ultima candela e recupero di un impulso lungo.
+  eps = 1e-8 * atr
+  body = abs(bar["c"] - bar["o"])
+  prev_body = abs(prior[-1]["c"] - prior[-1]["o"])
+  if body + eps < REJECTION_CONFIG_B_MIN_PREV_BODY_RATIO * prev_body:
+    return False
+  opposite = is_bear if direction == "LONG" else is_bull
+  long_bars = [b for b in reversed(prior[-REJECTION_CONFIG_B_RECOVERY_LOOKBACK:])
+         if opposite(b) and abs(b["c"] - b["o"]) + eps >= REJECTION_CONFIG_B_LONG_BODY_ATR * atr]
+  if not long_bars:
+    return True
+  # In caso di parita' del corpo, usa la candela piu' recente.
+  anchor = max(long_bars, key=lambda b: abs(b["c"] - b["o"]))
+  recovery = anchor["c"] + REJECTION_CONFIG_B_RECOVERY_RATIO * (anchor["o"] - anchor["c"])
+  return (bar["c"] + eps >= recovery if direction == "LONG"
+      else bar["c"] - eps <= recovery)
+
 def detect_price_rejection(symbol: str, candles: list[dict], close_time: int,
              timeframe: str) -> Optional[RejectionSetup]:
   if timeframe == "4H":
@@ -229,6 +252,8 @@ def detect_price_rejection(symbol: str, candles: list[dict], close_time: int,
       return None
     level = config_b_impulse(prior, direction, timeframe, atr)
     if level is None:
+      return None
+    if not config_b_body_recovery(bar, prior, direction, atr):
       return None
     # Solo CONFIG B: tocco/superamento dell'estremo locale e chiusura di rientro.
     if direction == "LONG":
@@ -514,6 +539,8 @@ class SignalEngine:
       f"CONFIG B: antecedenti contrari consecutivi 4H=1-{REJECTION_CONFIG_B_MAX_PRIOR_4H}, 1H=1-{REJECTION_CONFIG_B_MAX_PRIOR_1H}; "
       f"impulso netto >={REJECTION_CONFIG_B_MIN_IMPULSE_ATR:.2f} ATR; wick >={REJECTION_CONFIG_B_MIN_WICK_ATR:.2f} ATR\n"
       "CONFIG B: tocco/superamento estremo impulso e chiusura macro di rientro (LONG sopra minimo, SHORT sotto massimo)\n"
+      f"CONFIG B: corpo rifiuto >= {REJECTION_CONFIG_B_MIN_PREV_BODY_RATIO:.0%} del corpo precedente; "
+      f"ultime {REJECTION_CONFIG_B_RECOVERY_LOOKBACK} macro: recupero >= {REJECTION_CONFIG_B_RECOVERY_RATIO:.0%} del corpo contrario maggiore se >= {REJECTION_CONFIG_B_LONG_BODY_ATR:.2f} ATR\n"
       "REJECTION: solo colore direzionale M15; no filtri volume/corpo/wick/BTC o breakout M15\n"
       "REJECTION SL estremo wick +/-1 ATR14 macro; TP 0.50% / 1.00% / 1.50% dall'Entry\n"
       "REJECTION ANTIDUPLICATI: CONFIG A > CONFIG B; nella stessa config 4H > 1H; no ripetizione di episodi gia' accodati\n"
