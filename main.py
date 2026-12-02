@@ -46,15 +46,12 @@ REJECTION_WICK_BODY_1H = 3.0
 REJECTION_OPPOSITE_WICK_MAX = 0.05
 REJECTION_VOLUME_MIN = 1.10
 REJECTION_CONFIG_B_ENABLED = True
-REJECTION_CONFIG_B_MAX_PRIOR_4H = 2
-REJECTION_CONFIG_B_MAX_PRIOR_1H = 3
-REJECTION_CONFIG_B_MIN_IMPULSE_ATR = 1.0
-REJECTION_CONFIG_B_MIN_WICK_ATR = 0.50
-REJECTION_CONFIG_B_MIN_PREV_BODY_RATIO = 0.50
-REJECTION_CONFIG_B_RECOVERY_LOOKBACK = 3
+REJECTION_CONFIG_B_PRIOR_COUNT = 3
 REJECTION_CONFIG_B_LONG_BODY_ATR = 1.0
+REJECTION_CONFIG_B_MIN_BODY_RATIO = 0.50
+REJECTION_CONFIG_B_BODY_THRESHOLD_CAP_ATR = 0.80
 REJECTION_CONFIG_B_RECOVERY_RATIO = 0.50
-REJECTION_CONFIG_B_RULES_VERSION = "OPPOSITE_IMPULSE_ATR_LOCAL_RECOVERY_V3"
+REJECTION_CONFIG_B_RULES_VERSION = "THREE_CANDLES_CAPPED_BODY_INVALIDATION_V4"
 REJECTION_CONFIRM_BARS_4H = 2
 REJECTION_CONFIRM_BARS_1H = 1
 REJECTION_MAX_CONFIRM_BARS = 4
@@ -152,41 +149,51 @@ class RejectionSetup:
   @property
   def key(self) -> str:
     return f"REJECTION:{self.timeframe}:{self.symbol}:{self.macro_close_ms}"
-def config_b_impulse(prior: list[dict], direction: str, timeframe: str,
-            atr: float) -> Optional[float]:
-  # Solo candele macro chiuse, immediatamente precedenti e consecutive.
-  limit = REJECTION_CONFIG_B_MAX_PRIOR_4H if timeframe == "4H" else REJECTION_CONFIG_B_MAX_PRIOR_1H
-  opposite = is_bear if direction == "LONG" else is_bull
-  sign = -1 if direction == "LONG" else 1
-  for count in range(1, min(limit, len(prior)) + 1):
-    sequence = prior[-count:]
-    if not opposite(sequence[0]):
-      break
-    movement = sign * (sequence[-1]["c"] - sequence[0]["o"])
-    if movement + 1e-8 * atr >= REJECTION_CONFIG_B_MIN_IMPULSE_ATR * atr:
-      # Livello locale dell'impulso minimo sufficiente, da testare e recuperare.
-      return (min(b["l"] for b in sequence) if direction == "LONG"
-          else max(b["h"] for b in sequence))
-  return None
-
 def config_b_body_recovery(bar: dict, prior: list[dict], direction: str,
-               atr: float) -> bool:
-  # Solo B: corpo minimo rispetto all'ultima candela e recupero di un impulso lungo.
-  eps = 1e-8 * atr
-  body = abs(bar["c"] - bar["o"])
-  prev_body = abs(prior[-1]["c"] - prior[-1]["o"])
-  if body + eps < REJECTION_CONFIG_B_MIN_PREV_BODY_RATIO * prev_body:
-    return False
+               atr: float) -> Optional[float]:
+  # Solo B: tre antecedenti consecutivi, ATR14 storico di ciascuno.
+  count = REJECTION_CONFIG_B_PRIOR_COUNT
+  if len(prior) < REJECTION_ATR_PERIOD + count:
+    return None
   opposite = is_bear if direction == "LONG" else is_bull
-  long_bars = [b for b in reversed(prior[-REJECTION_CONFIG_B_RECOVERY_LOOKBACK:])
-         if opposite(b) and abs(b["c"] - b["o"]) + eps >= REJECTION_CONFIG_B_LONG_BODY_ATR * atr]
-  if not long_bars:
-    return True
-  # In caso di parita' del corpo, usa la candela piu' recente.
-  anchor = max(long_bars, key=lambda b: abs(b["c"] - b["o"]))
-  recovery = anchor["c"] + REJECTION_CONFIG_B_RECOVERY_RATIO * (anchor["o"] - anchor["c"])
-  return (bar["c"] + eps >= recovery if direction == "LONG"
-      else bar["c"] - eps <= recovery)
+  sequence = prior[-count:]
+  if not all(opposite(b) for b in sequence):
+    return None
+  long_found = False
+  for index in range(len(prior) - count, len(prior)):
+    candle = prior[index]
+    candle_atr = average_true_range(prior[:index + 1], REJECTION_ATR_PERIOD)
+    if candle_atr is None:
+      return None
+    if abs(candle["c"] - candle["o"]) > REJECTION_CONFIG_B_LONG_BODY_ATR * candle_atr:
+      long_found = True
+  if not long_found:
+    return None
+  longest = max(abs(b["c"] - b["o"]) for b in sequence)
+  minimum = min(REJECTION_CONFIG_B_MIN_BODY_RATIO * longest,
+                REJECTION_CONFIG_B_BODY_THRESHOLD_CAP_ATR * atr)
+  eps = 1e-8 * atr
+  if abs(bar["c"] - bar["o"]) + eps < minimum:
+    return None
+  last = sequence[-1]
+  level = last["c"] + REJECTION_CONFIG_B_RECOVERY_RATIO * (last["o"] - last["c"])
+  if direction == "LONG":
+    return level if bar["c"] + eps >= level else None
+  return level if bar["c"] - eps <= level else None
+
+def config_b_invalidated(setup: RejectionSetup, candles: list[dict], close_time: int) -> bool:
+  # Solo B: controlla tutti i massimi/minimi M15 chiusi dopo il rifiuto,
+  # anche se una conferma precedente era bloccata dalla priorita' A/4H.
+  if not setup.config_b:
+    return False
+  for bar in candles:
+    if bar["t"] < setup.macro_close_ms or bar["t"] + FIFTEEN_MIN_MS > close_time:
+      continue
+    if setup.direction == "SHORT" and bar["h"] > setup.rejection_price:
+      return True
+    if setup.direction == "LONG" and bar["l"] < setup.rejection_price:
+      return True
+  return False
 
 def detect_price_rejection(symbol: str, candles: list[dict], close_time: int,
              timeframe: str) -> Optional[RejectionSetup]:
@@ -246,22 +253,9 @@ def detect_price_rejection(symbol: str, candles: list[dict], close_time: int,
   if atr is None:
     return None
   if config_b:
-    wick = (bar["h"] - max(bar["o"], bar["c"]) if direction == "SHORT"
-        else min(bar["o"], bar["c"]) - bar["l"])
-    if wick + 1e-8 * atr < REJECTION_CONFIG_B_MIN_WICK_ATR * atr:
-      return None
-    level = config_b_impulse(prior, direction, timeframe, atr)
+    level = config_b_body_recovery(bar, prior, direction, atr)
     if level is None:
       return None
-    if not config_b_body_recovery(bar, prior, direction, atr):
-      return None
-    # Solo CONFIG B: tocco/superamento dell'estremo locale e chiusura di rientro.
-    if direction == "LONG":
-      if not (bar["l"] <= level and bar["c"] > level):
-        return None
-    else:
-      if not (bar["h"] >= level and bar["c"] < level):
-        return None
   sl = extreme + REJECTION_SL_ATR * atr if direction == "SHORT" else extreme - REJECTION_SL_ATR * atr
   if sl <= 0:
     return None
@@ -276,6 +270,8 @@ def rejection_same_episode(a: RejectionSetup, b: RejectionSetup) -> bool:
 def evaluate_price_rejection(setup: RejectionSetup, candles: list[dict],
               close_time: int) -> Optional[dict]:
   if setup.config_b and not REJECTION_CONFIG_B_ENABLED:
+    return None
+  if config_b_invalidated(setup, candles, close_time):
     return None
   elapsed = close_time - setup.macro_close_ms
   if not (0 < elapsed <= REJECTION_MAX_CONFIRM_BARS * FIFTEEN_MIN_MS):
@@ -535,12 +531,10 @@ class SignalEngine:
       "PRICE REJECTION 1H: wick rifiuto >=3x corpo; opposta <=5% range; livello 24h (24 barre)\n"
       f"REJECTION volume macro >={REJECTION_VOLUME_MIN:.2f}x mediana delle 20 candele precedenti dello stesso timeframe\n"
       "REJECTION SHORT macro verde / LONG macro rossa; conferma M15 4H=2 consecutive, 1H=1; max 4 M15\n"
-      f"CONFIG B {'ATTIVA' if REJECTION_CONFIG_B_ENABLED else 'DISATTIVA'}: SHORT macro rossa / LONG macro verde; livello locale impulso, senza livello 24h\n"
-      f"CONFIG B: antecedenti contrari consecutivi 4H=1-{REJECTION_CONFIG_B_MAX_PRIOR_4H}, 1H=1-{REJECTION_CONFIG_B_MAX_PRIOR_1H}; "
-      f"impulso netto >={REJECTION_CONFIG_B_MIN_IMPULSE_ATR:.2f} ATR; wick >={REJECTION_CONFIG_B_MIN_WICK_ATR:.2f} ATR\n"
-      "CONFIG B: tocco/superamento estremo impulso e chiusura macro di rientro (LONG sopra minimo, SHORT sotto massimo)\n"
-      f"CONFIG B: corpo rifiuto >= {REJECTION_CONFIG_B_MIN_PREV_BODY_RATIO:.0%} del corpo precedente; "
-      f"ultime {REJECTION_CONFIG_B_RECOVERY_LOOKBACK} macro: recupero >= {REJECTION_CONFIG_B_RECOVERY_RATIO:.0%} del corpo contrario maggiore se >= {REJECTION_CONFIG_B_LONG_BODY_ATR:.2f} ATR\n"
+      f"CONFIG B {'ATTIVA' if REJECTION_CONFIG_B_ENABLED else 'DISATTIVA'}: SHORT macro rossa / LONG macro verde; senza livello 24h o estremo locale obbligatorio\n"
+      f"CONFIG B: {REJECTION_CONFIG_B_PRIOR_COUNT} antecedenti contrari consecutivi 4H/1H; almeno un corpo > {REJECTION_CONFIG_B_LONG_BODY_ATR:.2f} ATR14 della propria candela\n"
+      f"CONFIG B: chiusura oltre o a meta' del corpo precedente; corpo minimo min({REJECTION_CONFIG_B_MIN_BODY_RATIO:.0%} del corpo antecedente maggiore, {REJECTION_CONFIG_B_BODY_THRESHOLD_CAP_ATR:.2f} ATR14 precedente al rifiuto)\n"
+      "CONFIG B: wick 4H >=2x, 1H >=3x; opposta <=5% range; invalidazione anticipata se M15 viola estremo wick prima del segnale\n"
       "REJECTION: solo colore direzionale M15; no filtri volume/corpo/wick/BTC o breakout M15\n"
       "REJECTION SL estremo wick +/-1 ATR14 macro; TP 0.50% / 1.00% / 1.50% dall'Entry\n"
       "REJECTION ANTIDUPLICATI: CONFIG A > CONFIG B; nella stessa config 4H > 1H; no ripetizione di episodi gia' accodati\n"
@@ -679,7 +673,7 @@ class SignalEngine:
           changed = True
           log.info("PRICE REJECTION SETUP %s %s %s %s %s estremo %s%s",
               timeframe, symbol, candidate.direction,
-              "livello_impulso" if config_b else "livello24h", price_string(candidate.level),
+              "meta_corpo_precedente" if config_b else "livello24h", price_string(candidate.level),
               price_string(candidate.rejection_price), " CONFIG B" if candidate.config_b else "")
       for key, setup in list(self.rejection_setups.items()):
         if setup.symbol != symbol or setup.timeframe != timeframe or setup.config_b != config_b:
@@ -691,6 +685,12 @@ class SignalEngine:
           log.info("PRICE REJECTION DUPLICATO SOPPRESSO %s %s", timeframe, symbol)
           continue
         if close_t <= setup.macro_close_ms:
+          continue
+        if config_b and config_b_invalidated(setup, history, close_t):
+          self.rejection_setups.pop(key, None)
+          changed = True
+          log.info("PRICE REJECTION CONFIG B INVALIDATO %s %s %s: estremo wick violato",
+              timeframe, symbol, setup.direction)
           continue
         # A non attende mai un setup B. A parita' di config resta la priorita' 4H.
         blocked = any(
