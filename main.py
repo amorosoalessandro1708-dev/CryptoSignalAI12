@@ -44,7 +44,8 @@ REJECTION_LOOKBACK_1H = 24
 REJECTION_WICK_BODY_4H = 2.0
 REJECTION_WICK_BODY_1H = 3.0
 REJECTION_OPPOSITE_WICK_MAX = 0.05
-REJECTION_VOLUME_MIN = 1.10
+REJECTION_VOLUME_MIN = 1.20
+REJECTION_CONFIG_B_VOLUME_MIN = 1.10
 REJECTION_CONFIG_B_ENABLED = True
 REJECTION_CONFIG_B_PRIOR_COUNT = 3
 REJECTION_CONFIG_B_LONG_BODY_ATR = 1.0
@@ -218,7 +219,7 @@ def detect_price_rejection(symbol: str, candles: list[dict], close_time: int,
     return None
   bar, prior = macro[-1], macro[:-1]
   base = median(float(b["v"]) for b in prior[-20:])
-  if base <= 0 or float(bar["v"]) / base < REJECTION_VOLUME_MIN:
+  if base <= 0 or float(bar["v"]) / base < min(REJECTION_VOLUME_MIN, REJECTION_CONFIG_B_VOLUME_MIN):
     return None
   parts = ratios(bar)
   if parts is None:
@@ -248,6 +249,10 @@ def detect_price_rejection(symbol: str, candles: list[dict], close_time: int,
     direction, extreme = "LONG", float(bar["l"])
     config_b = True
   else:
+    return None
+  # Soglia specifica del ramo: A 1.20x, B 1.10x.
+  volume_min = REJECTION_CONFIG_B_VOLUME_MIN if config_b else REJECTION_VOLUME_MIN
+  if float(bar["v"]) / base < volume_min:
     return None
   atr = average_true_range(prior, REJECTION_ATR_PERIOD)
   if atr is None:
@@ -529,7 +534,7 @@ class SignalEngine:
       f"{len(self.active_symbols)}/{len(SYMBOLS)} crypto USDT perpetual | SOLO PRICE REJECTION 4H/1H\n"
       "PRICE REJECTION 4H: wick rifiuto >=2x corpo; opposta <=5% range; livello 24h (6 barre)\n"
       "PRICE REJECTION 1H: wick rifiuto >=3x corpo; opposta <=5% range; livello 24h (24 barre)\n"
-      f"REJECTION volume macro >={REJECTION_VOLUME_MIN:.2f}x mediana delle 20 candele precedenti dello stesso timeframe\n"
+      f"REJECTION volume macro CONFIG A >={REJECTION_VOLUME_MIN:.2f}x / CONFIG B >={REJECTION_CONFIG_B_VOLUME_MIN:.2f}x mediana delle 20 candele precedenti dello stesso timeframe\n"
       "REJECTION SHORT macro verde / LONG macro rossa; conferma M15 4H=2 consecutive, 1H=1; max 4 M15\n"
       f"CONFIG B {'ATTIVA' if REJECTION_CONFIG_B_ENABLED else 'DISATTIVA'}: SHORT macro rossa / LONG macro verde; senza livello 24h o estremo locale obbligatorio\n"
       f"CONFIG B: {REJECTION_CONFIG_B_PRIOR_COUNT} antecedenti contrari consecutivi 4H/1H; almeno un corpo > {REJECTION_CONFIG_B_LONG_BODY_ATR:.2f} ATR14 della propria candela\n"
