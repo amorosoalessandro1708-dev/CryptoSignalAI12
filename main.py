@@ -56,6 +56,7 @@ REJECTION_CONFIG_B_RULES_VERSION = "THREE_CANDLES_CAPPED_BODY_INVALIDATION_V4"
 REJECTION_CONFIRM_BARS_4H = 2
 REJECTION_CONFIRM_BARS_1H = 1
 REJECTION_MAX_CONFIRM_BARS = 4
+REJECTION_CONFIG_A_MAX_CONFIRM_BARS_1H = 2
 REJECTION_ATR_PERIOD = 14
 REJECTION_SL_ATR = 1.0
 REJECTION_TAKE_PROFITS_PERCENT = (0.005, 0.01, 0.015)
@@ -266,6 +267,10 @@ def detect_price_rejection(symbol: str, candles: list[dict], close_time: int,
     return None
   return RejectionSetup(symbol, direction, timeframe, bar["t"], close_time,
              level, extreme, atr, sl, config_b=config_b)
+def rejection_confirmation_window(timeframe: str, config_b: bool) -> int:
+  count = REJECTION_CONFIG_A_MAX_CONFIRM_BARS_1H if timeframe == "1H" and not config_b else REJECTION_MAX_CONFIRM_BARS
+  return count * FIFTEEN_MIN_MS
+
 def rejection_same_episode(a: RejectionSetup, b: RejectionSetup) -> bool:
   window = REJECTION_MAX_CONFIRM_BARS * FIFTEEN_MIN_MS
   return (a.symbol == b.symbol and a.direction == b.direction
@@ -279,7 +284,7 @@ def evaluate_price_rejection(setup: RejectionSetup, candles: list[dict],
   if config_b_invalidated(setup, candles, close_time):
     return None
   elapsed = close_time - setup.macro_close_ms
-  if not (0 < elapsed <= REJECTION_MAX_CONFIRM_BARS * FIFTEEN_MIN_MS):
+  if not (0 < elapsed <= rejection_confirmation_window(setup.timeframe, setup.config_b)):
     return None
   count = REJECTION_CONFIRM_BARS_4H if setup.timeframe == "4H" else REJECTION_CONFIRM_BARS_1H
   recent = candles[-count:]
@@ -290,6 +295,26 @@ def evaluate_price_rejection(setup: RejectionSetup, candles: list[dict],
   directional = is_bull if setup.direction == "LONG" else is_bear
   if not all(directional(b) for b in recent):
     return None
+  # Solo CONFIG A 1H: la seconda M15 deve avere un corpo almeno al 50%
+  # del proprio range e recuperare per intero il corpo della prima, se contraria.
+  if not setup.config_b and setup.timeframe == "1H" and elapsed == 2 * FIFTEEN_MIN_MS:
+    if len(candles) < 2 or candles[-2]["t"] != setup.macro_close_ms:
+      return None
+    first, second = candles[-2:]
+    parts = ratios(second)
+    if parts is None or parts[0] + 1e-8 < 0.50:
+      return None
+    opposite = is_bear if setup.direction == "LONG" else is_bull
+    if opposite(first):
+      first_body = abs(first["c"] - first["o"])
+      second_body = abs(second["c"] - second["o"])
+      eps = 1e-12 * max(abs(first["o"]), abs(first["c"]), abs(second["o"]), abs(second["c"]))
+      if second_body + eps < first_body:
+        return None
+      if setup.direction == "LONG" and second["c"] + eps < first["o"]:
+        return None
+      if setup.direction == "SHORT" and second["c"] - eps > first["o"]:
+        return None
   entry = float(recent[-1]["c"])
   sign = 1 if setup.direction == "LONG" else -1
   if entry <= 0 or sign * (entry - setup.sl) <= 0:
@@ -535,12 +560,14 @@ class SignalEngine:
       "PRICE REJECTION 4H: wick rifiuto >=2x corpo; opposta <=5% range; livello 24h (6 barre)\n"
       "PRICE REJECTION 1H: wick rifiuto >=3x corpo; opposta <=5% range; livello 24h (24 barre)\n"
       f"REJECTION volume macro CONFIG A >={REJECTION_VOLUME_MIN:.2f}x / CONFIG B >={REJECTION_CONFIG_B_VOLUME_MIN:.2f}x mediana delle 20 candele precedenti dello stesso timeframe\n"
-      "REJECTION SHORT macro verde / LONG macro rossa; conferma M15 4H=2 consecutive, 1H=1; max 4 M15\n"
+      "REJECTION SHORT macro verde / LONG macro rossa; conferma M15 4H=2 consecutive, 1H=1\n"
+      f"REJECTION attesa max: CONFIG A 1H={REJECTION_CONFIG_A_MAX_CONFIRM_BARS_1H} M15; A 4H e CONFIG B 1H/4H={REJECTION_MAX_CONFIRM_BARS} M15\n"
       f"CONFIG B {'ATTIVA' if REJECTION_CONFIG_B_ENABLED else 'DISATTIVA'}: SHORT macro rossa / LONG macro verde; senza livello 24h o estremo locale obbligatorio\n"
       f"CONFIG B: {REJECTION_CONFIG_B_PRIOR_COUNT} antecedenti contrari consecutivi 4H/1H; almeno un corpo > {REJECTION_CONFIG_B_LONG_BODY_ATR:.2f} ATR14 della propria candela\n"
       f"CONFIG B: chiusura oltre o a meta' del corpo precedente; corpo minimo min({REJECTION_CONFIG_B_MIN_BODY_RATIO:.0%} del corpo antecedente maggiore, {REJECTION_CONFIG_B_BODY_THRESHOLD_CAP_ATR:.2f} ATR14 precedente al rifiuto)\n"
       "CONFIG B: wick 4H >=2x, 1H >=3x; opposta <=5% range; invalidazione anticipata se M15 viola estremo wick prima del segnale\n"
-      "REJECTION: solo colore direzionale M15; no filtri volume/corpo/wick/BTC o breakout M15\n"
+      "REJECTION M15: colore direzionale; no filtri volume/BTC o breakout M15; corpo/wick liberi salvo seconda M15 CONFIG A 1H\n"
+      "CONFIG A 1H: seconda M15 corpo >=50% range; se prima contraria, corpo >= corpo precedente e chiusura a recupero integrale del corpo\n"
       "REJECTION SL estremo wick +/-1 ATR14 macro; TP 0.50% / 1.00% / 1.50% dall'Entry\n"
       "REJECTION ANTIDUPLICATI: CONFIG A > CONFIG B; nella stessa config 4H > 1H; no ripetizione di episodi gia' accodati\n"
       "ANTIDUPLICATI: A4H > A1H > B4H > B1H; una notifica per coppia e chiusura 15m"
@@ -650,7 +677,7 @@ class SignalEngine:
   def process_rejection(self, symbol: str, bar_t: int, timeframe: str,
               *, config_b: bool = False) -> None:
     close_t = bar_t + FIFTEEN_MIN_MS
-    window = REJECTION_MAX_CONFIRM_BARS * FIFTEEN_MIN_MS
+    window = rejection_confirmation_window(timeframe, config_b)
     period = FOUR_HOURS_MS if timeframe == "4H" else ONE_HOUR_MS
     with self.lock:
       history = self.recent(symbol)
@@ -702,7 +729,7 @@ class SignalEngine:
           ((config_b and not other.config_b)
            or (other.config_b == config_b and timeframe == "1H" and other.timeframe == "4H"))
           and rejection_same_episode(setup, other)
-          and other.macro_close_ms <= close_t <= other.macro_close_ms + window
+          and other.macro_close_ms <= close_t <= other.macro_close_ms + rejection_confirmation_window(other.timeframe, other.config_b)
           for other in self.rejection_setups.values())
         out = None if blocked else evaluate_price_rejection(setup, history, close_t)
         if out is not None:
