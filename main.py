@@ -53,10 +53,12 @@ REJECTION_CONFIRM_WICK_MAX_15M = 0.15
 REJECTION_DOUBLE_BODY_15M = 0.50
 REJECTION_DOUBLE_WICK_15M = 0.30
 REJECTION_DOUBLE_OPPOSITE_WICK_15M = 0.05
-REJECTION_CONFIRM_BARS_4H = 2
+REJECTION_CONFIRM_BARS_4H = 1
 REJECTION_CONFIRM_BARS_1H = 1
 REJECTION_MAX_CONFIRM_BARS = 4
-REJECTION_CONFIG_A_MAX_CONFIRM_BARS_1H = 2
+REJECTION_CONFIG_A_MAX_CONFIRM_BARS_1H = 3
+REJECTION_CONFIRM_BODY_4H = 0.25
+REJECTION_CONFIRM_BODY_1H = 0.40
 REJECTION_ATR_PERIOD = 14
 REJECTION_SL_ATR = 1.0
 REJECTION_TAKE_PROFITS_PERCENT = (0.005, 0.01, 0.015)
@@ -278,26 +280,12 @@ def evaluate_price_rejection(setup: RejectionSetup, candles: list[dict],
   directional = is_bull if setup.direction == "LONG" else is_bear
   if not all(directional(b) for b in recent):
     return None
-  # Solo CONFIG A 1H: la seconda M15 deve avere un corpo almeno al 50%
-  # del proprio range e recuperare per intero il corpo della prima, se contraria.
-  if setup.timeframe == "1H" and elapsed == 2 * FIFTEEN_MIN_MS:
-    if len(candles) < 2 or candles[-2]["t"] != setup.macro_close_ms:
+  # Solo 4H/1H: una M15 direzionale con corpo minimo sul proprio range.
+  if setup.timeframe in {"4H", "1H"}:
+    minimum = REJECTION_CONFIRM_BODY_4H if setup.timeframe == "4H" else REJECTION_CONFIRM_BODY_1H
+    parts = ratios(recent[-1])
+    if parts is None or parts[0] + 1e-8 < minimum:
       return None
-    first, second = candles[-2:]
-    parts = ratios(second)
-    if parts is None or parts[0] + 1e-8 < 0.50:
-      return None
-    opposite = is_bear if setup.direction == "LONG" else is_bull
-    if opposite(first):
-      first_body = abs(first["c"] - first["o"])
-      second_body = abs(second["c"] - second["o"])
-      eps = 1e-12 * max(abs(first["o"]), abs(first["c"]), abs(second["o"]), abs(second["c"]))
-      if second_body + eps < first_body:
-        return None
-      if setup.direction == "LONG" and second["c"] + eps < first["o"]:
-        return None
-      if setup.direction == "SHORT" and second["c"] - eps > first["o"]:
-        return None
   entry = float(recent[-1]["c"])
   sl = setup.sl
   if setup.timeframe == "15M":
@@ -546,11 +534,11 @@ class SignalEngine:
       "PRICE REJECTION 1H: wick rifiuto >=3x corpo; opposta <=5% range; livello 24h (24 barre)\n"
       "PRICE REJECTION 15M: wick rifiuto >=4x corpo; opposta <=5% range; livello 24h (96 barre)\n"
       f"REJECTION volume 4H/1H >={REJECTION_VOLUME_MIN:.2f}x; 15M >={REJECTION_VOLUME_MIN_15M:.2f}x mediana delle 20 precedenti\n"
-      "REJECTION SHORT macro verde / LONG macro rossa; conferma M15 4H=2 consecutive, 1H=1\n"
+      "REJECTION SHORT macro verde / LONG macro rossa; conferma M15 4H=1, 1H=1\n"
       f"REJECTION attesa max: 1H={REJECTION_CONFIG_A_MAX_CONFIRM_BARS_1H} M15; 4H={REJECTION_MAX_CONFIRM_BARS} M15; 15M=1 M15\n"
       "REJECTION 15M: conferma classica corpo >=70%, ciascuna wick <=15%, senza violare estremo; doppio rifiuto corpo >=50%, wick favorevole >=30%, contraria <=5%; recupero integrale del corpo di rifiuto\n"
       "REJECTION 15M: doppio rifiuto puo' superare estremo; SL oltre estremo delle due candele +/-1 ATR15 precedente\n"
-      "CONFIG A 1H: seconda M15 corpo >=50% range; se prima contraria, corpo >= corpo precedente e chiusura a recupero integrale del corpo\n"
+      f"REJECTION conferma 4H/1H: corpo M15 >= {REJECTION_CONFIRM_BODY_4H:.0%} / {REJECTION_CONFIRM_BODY_1H:.0%} range; wick libere; nessun recupero corpo precedente\n"
       "REJECTION SL estremo wick +/-1 ATR14 macro; TP 0.50% / 1.00% / 1.50% dall'Entry\n"
       "REJECTION ANTIDUPLICATI: 4H > 1H > 15M; M15 non blocca setup macro successivi\n"
       "ANTIDUPLICATI: una notifica per coppia e chiusura 15m"
