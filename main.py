@@ -48,17 +48,11 @@ REJECTION_VOLUME_MIN = 1.20
 REJECTION_LOOKBACK_15M = 96
 REJECTION_WICK_BODY_15M = 4.0
 REJECTION_VOLUME_MIN_15M = 1.50
-REJECTION_CONFIRM_BODY_15M = 0.70
-REJECTION_CONFIRM_WICK_MAX_15M = 0.15
-REJECTION_DOUBLE_BODY_15M = 0.50
-REJECTION_DOUBLE_WICK_15M = 0.30
-REJECTION_DOUBLE_OPPOSITE_WICK_15M = 0.05
 REJECTION_CONFIRM_BARS_4H = 1
 REJECTION_CONFIRM_BARS_1H = 1
-REJECTION_MAX_CONFIRM_BARS = 4
-REJECTION_CONFIG_A_MAX_CONFIRM_BARS_1H = 3
-REJECTION_CONFIRM_BODY_4H = 0.25
-REJECTION_CONFIRM_BODY_1H = 0.40
+REJECTION_MAX_CONFIRM_BARS = 6
+REJECTION_CONFIG_A_MAX_CONFIRM_BARS_1H = 4
+REJECTION_MAX_CONFIRM_BARS_15M = 3
 REJECTION_ATR_PERIOD = 14
 REJECTION_SL_ATR = 1.0
 REJECTION_TAKE_PROFITS_PERCENT = (0.005, 0.01, 0.015)
@@ -209,62 +203,20 @@ def detect_price_rejection(symbol: str, candles: list[dict], close_time: int,
   return RejectionSetup(symbol, direction, timeframe, bar["t"], close_time,
              level, extreme, atr, sl)
 def rejection_confirmation_window(timeframe: str) -> int:
-  if timeframe == "15M":
-    return FIFTEEN_MIN_MS
-  count = REJECTION_CONFIG_A_MAX_CONFIRM_BARS_1H if timeframe == "1H" else REJECTION_MAX_CONFIRM_BARS
+  count = {"4H": REJECTION_MAX_CONFIRM_BARS,
+       "1H": REJECTION_CONFIG_A_MAX_CONFIRM_BARS_1H,
+       "15M": REJECTION_MAX_CONFIRM_BARS_15M}[timeframe]
   return count * FIFTEEN_MIN_MS
 
 def rejection_same_episode(a: RejectionSetup, b: RejectionSetup) -> bool:
-  window = REJECTION_MAX_CONFIRM_BARS * FIFTEEN_MIN_MS
+  # L'episodio comprende la finestra effettiva di ciascun timeframe.
   return (a.symbol == b.symbol and a.direction == b.direction
       and a.timeframe != b.timeframe
-      and a.macro_open_ms < b.macro_close_ms + window
-      and b.macro_open_ms < a.macro_close_ms + window)
+      and a.macro_open_ms < b.macro_close_ms + rejection_confirmation_window(b.timeframe)
+      and b.macro_open_ms < a.macro_close_ms + rejection_confirmation_window(a.timeframe))
 def rejection_duplicate(setup: RejectionSetup, sent: RejectionSetup) -> bool:
   # M15 non puo' sopprimere un successivo segnale 4H/1H.
   return sent.timeframe != "15M" and rejection_same_episode(setup, sent)
-
-def evaluate_m15_confirmation(setup: RejectionSetup, candles: list[dict],
-                 close_time: int) -> Optional[tuple[float, float]]:
-  if (close_time != setup.macro_close_ms + FIFTEEN_MIN_MS or len(candles) < 2
-      or candles[-2]["t"] != setup.macro_open_ms
-      or candles[-1]["t"] != setup.macro_close_ms):
-    return None
-  rejection, confirmation = candles[-2:]
-  parts = ratios(confirmation)
-  if parts is None:
-    return None
-  body, upper, lower = parts
-  long = setup.direction == "LONG"
-  if not (is_bull(confirmation) if long else is_bear(confirmation)):
-    return None
-  eps = 1e-8
-  price_eps = 1e-12 * max(abs(rejection["o"]), abs(rejection["c"]),
-                            abs(confirmation["o"]), abs(confirmation["c"]))
-  if abs(confirmation["c"] - confirmation["o"]) + price_eps < abs(rejection["c"] - rejection["o"]):
-    return None
-  if long and confirmation["c"] + price_eps < rejection["o"]:
-    return None
-  if not long and confirmation["c"] - price_eps > rejection["o"]:
-    return None
-  favorable, contrary = (lower, upper) if long else (upper, lower)
-  violates = (confirmation["l"] < setup.rejection_price if long
-              else confirmation["h"] > setup.rejection_price)
-  classic = (body + eps >= REJECTION_CONFIRM_BODY_15M
-             and upper <= REJECTION_CONFIRM_WICK_MAX_15M + eps
-             and lower <= REJECTION_CONFIRM_WICK_MAX_15M + eps
-             and not violates)
-  double = (body + eps >= REJECTION_DOUBLE_BODY_15M
-            and favorable + eps >= REJECTION_DOUBLE_WICK_15M
-            and contrary <= REJECTION_DOUBLE_OPPOSITE_WICK_15M + eps)
-  if not (classic or double):
-    return None
-  extreme = (min(setup.rejection_price, confirmation["l"]) if long
-             else max(setup.rejection_price, confirmation["h"]))
-  sl = extreme - REJECTION_SL_ATR * setup.atr if long else extreme + REJECTION_SL_ATR * setup.atr
-  if sl <= 0:
-    return None
-  return float(confirmation["c"]), sl
 
 def evaluate_price_rejection(setup: RejectionSetup, candles: list[dict],
               close_time: int) -> Optional[dict]:
@@ -280,19 +232,31 @@ def evaluate_price_rejection(setup: RejectionSetup, candles: list[dict],
   directional = is_bull if setup.direction == "LONG" else is_bear
   if not all(directional(b) for b in recent):
     return None
-  # Solo 4H/1H: una M15 direzionale con corpo minimo sul proprio range.
-  if setup.timeframe in {"4H", "1H"}:
-    minimum = REJECTION_CONFIRM_BODY_4H if setup.timeframe == "4H" else REJECTION_CONFIRM_BODY_1H
-    parts = ratios(recent[-1])
-    if parts is None or parts[0] + 1e-8 < minimum:
-      return None
-  entry = float(recent[-1]["c"])
+  # Tutti i timeframe: una sola M15 direzionale deve chiudere al prezzo
+  # di apertura del rifiuto o oltre. L'apertura della prima M15 del
+  # rifiuto coincide con quella della candela macro aggregata.
+  rejection_start = next((b for b in candles if b["t"] == setup.macro_open_ms), None)
+  if rejection_start is None:
+    return None
+  reference = float(rejection_start["o"])
+  confirmation = recent[-1]
+  entry = float(confirmation["c"])
+  # Uguaglianza ammessa; il massimo/minimo della M15 non basta.
+  price_eps = 1e-12 * max(abs(reference), abs(entry))
+  if setup.direction == "LONG" and entry + price_eps < reference:
+    return None
+  if setup.direction == "SHORT" and entry - price_eps > reference:
+    return None
   sl = setup.sl
   if setup.timeframe == "15M":
-    result = evaluate_m15_confirmation(setup, candles, close_time)
-    if result is None:
+    # Mantiene il calcolo SL M15 precedente: estremo piu' distante
+    # fra candela di rifiuto e candela di conferma effettiva.
+    if setup.direction == "LONG":
+      sl = min(setup.rejection_price, confirmation["l"]) - REJECTION_SL_ATR * setup.atr
+    else:
+      sl = max(setup.rejection_price, confirmation["h"]) + REJECTION_SL_ATR * setup.atr
+    if sl <= 0:
       return None
-    entry, sl = result
   sign = 1 if setup.direction == "LONG" else -1
   if entry <= 0 or sign * (entry - sl) <= 0:
     return None
@@ -534,11 +498,10 @@ class SignalEngine:
       "PRICE REJECTION 1H: wick rifiuto >=3x corpo; opposta <=5% range; livello 24h (24 barre)\n"
       "PRICE REJECTION 15M: wick rifiuto >=4x corpo; opposta <=5% range; livello 24h (96 barre)\n"
       f"REJECTION volume 4H/1H >={REJECTION_VOLUME_MIN:.2f}x; 15M >={REJECTION_VOLUME_MIN_15M:.2f}x mediana delle 20 precedenti\n"
-      "REJECTION SHORT macro verde / LONG macro rossa; conferma M15 4H=1, 1H=1\n"
-      f"REJECTION attesa max: 1H={REJECTION_CONFIG_A_MAX_CONFIRM_BARS_1H} M15; 4H={REJECTION_MAX_CONFIRM_BARS} M15; 15M=1 M15\n"
-      "REJECTION 15M: conferma classica corpo >=70%, ciascuna wick <=15%, senza violare estremo; doppio rifiuto corpo >=50%, wick favorevole >=30%, contraria <=5%; recupero integrale del corpo di rifiuto\n"
-      "REJECTION 15M: doppio rifiuto puo' superare estremo; SL oltre estremo delle due candele +/-1 ATR15 precedente\n"
-      f"REJECTION conferma 4H/1H: corpo M15 >= {REJECTION_CONFIRM_BODY_4H:.0%} / {REJECTION_CONFIRM_BODY_1H:.0%} range; wick libere; nessun recupero corpo precedente\n"
+      "REJECTION SHORT macro verde / LONG macro rossa; una M15 direzionale per tutti i timeframe\n"
+      f"REJECTION attesa max: 4H={REJECTION_MAX_CONFIRM_BARS} M15; 1H={REJECTION_CONFIG_A_MAX_CONFIRM_BARS_1H} M15; 15M={REJECTION_MAX_CONFIRM_BARS_15M} M15\n"
+      "REJECTION conferma: LONG chiusura M15 >= apertura rifiuto; SHORT chiusura M15 <= apertura rifiuto; uguaglianza ammessa; corpo percentuale e wick liberi; nessun filtro volume conferma\n"
+      "REJECTION 15M: SL oltre estremo di rifiuto e conferma +/-1 ATR15 precedente\n"
       "REJECTION SL estremo wick +/-1 ATR14 macro; TP 0.50% / 1.00% / 1.50% dall'Entry\n"
       "REJECTION ANTIDUPLICATI: 4H > 1H > 15M; M15 non blocca setup macro successivi\n"
       "ANTIDUPLICATI: una notifica per coppia e chiusura 15m"
