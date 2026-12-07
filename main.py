@@ -54,6 +54,8 @@ REJECTION_MAX_CONFIRM_BARS = 6
 REJECTION_CONFIG_A_MAX_CONFIRM_BARS_1H = 4
 REJECTION_MAX_CONFIRM_BARS_15M = 3
 REJECTION_ATR_PERIOD = 14
+REJECTION_MIN_RANGE_ATR_1H = 1.50
+REJECTION_MIN_RANGE_ATR_15M = 2.00
 REJECTION_SL_ATR = 1.0
 REJECTION_TAKE_PROFITS_PERCENT = (0.005, 0.01, 0.015)
 REJECTION_MODE = "PRICE REJECTION"
@@ -146,6 +148,14 @@ class RejectionSetup:
   @property
   def key(self) -> str:
     return f"REJECTION:{self.timeframe}:{self.symbol}:{self.macro_close_ms}"
+def rejection_range_valid(timeframe: str, high: float, low: float, atr: float) -> bool:
+  # Range totale H-L, non la sola wick. ATR14 precedente dello stesso timeframe.
+  minimum = {"1H": REJECTION_MIN_RANGE_ATR_1H,
+         "15M": REJECTION_MIN_RANGE_ATR_15M}.get(timeframe)
+  if minimum is None:
+    return True  # 4H invariato.
+  return atr > 0 and high - low + 1e-8 * atr >= minimum * atr
+
 def detect_price_rejection(symbol: str, candles: list[dict], close_time: int,
              timeframe: str) -> Optional[RejectionSetup]:
   if timeframe == "4H":
@@ -196,6 +206,8 @@ def detect_price_rejection(symbol: str, candles: list[dict], close_time: int,
     return None
   atr = average_true_range(prior, REJECTION_ATR_PERIOD)
   if atr is None:
+    return None
+  if not rejection_range_valid(timeframe, bar["h"], bar["l"], atr):
     return None
   sl = extreme + REJECTION_SL_ATR * atr if direction == "SHORT" else extreme - REJECTION_SL_ATR * atr
   if sl <= 0:
@@ -491,6 +503,25 @@ class SignalEngine:
           self.bars[sym] = {}
       if index % 10 == 0:
         log.info("Storico pronto per %d/%d coppie", index, len(self.active_symbols))
+    # Applica il nuovo filtro anche ai setup 1H/15M ancora in attesa
+    # ripristinati da uno stato precedente, senza toccare i setup 4H o l'outbox.
+    removed = False
+    with self.lock:
+      for key, setup in list(self.rejection_setups.items()):
+        if setup.timeframe not in {"1H", "15M"}:
+          continue
+        bucket = self.bars.get(setup.symbol, {})
+        starts = range(setup.macro_open_ms, setup.macro_close_ms, FIFTEEN_MIN_MS)
+        bars = [bucket.get(t) for t in starts]
+        if (not bars or any(b is None for b in bars)
+            or not rejection_range_valid(setup.timeframe, max(b["h"] for b in bars),
+                            min(b["l"] for b in bars), setup.atr)):
+          self.rejection_setups.pop(key, None)
+          removed = True
+          log.info("PRICE REJECTION %s SETUP RIPRISTINATO SCARTATO %s: range ATR insufficiente o non verificabile",
+              setup.timeframe, setup.symbol)
+      if removed:
+        self.persist()
     status = (
       f"🟢 {BOT_NAME} V{BOT_VERSION} AVVIATO [SIMULAZIONE]\n"
       f"{len(self.active_symbols)}/{len(SYMBOLS)} crypto USDT perpetual | SOLO PRICE REJECTION 4H/1H/15M\n"
@@ -498,6 +529,7 @@ class SignalEngine:
       "PRICE REJECTION 1H: wick rifiuto >=3x corpo; opposta <=5% range; livello 24h (24 barre)\n"
       "PRICE REJECTION 15M: wick rifiuto >=4x corpo; opposta <=5% range; livello 24h (96 barre)\n"
       f"REJECTION volume 4H/1H >={REJECTION_VOLUME_MIN:.2f}x; 15M >={REJECTION_VOLUME_MIN_15M:.2f}x mediana delle 20 precedenti\n"
+      f"REJECTION range totale (H-L): 1H >={REJECTION_MIN_RANGE_ATR_1H:.2f} ATR14; 15M >={REJECTION_MIN_RANGE_ATR_15M:.2f} ATR14; ATR precedente stesso timeframe; 4H senza filtro range\n"
       "REJECTION SHORT macro verde / LONG macro rossa; una M15 direzionale per tutti i timeframe\n"
       f"REJECTION attesa max: 4H={REJECTION_MAX_CONFIRM_BARS} M15; 1H={REJECTION_CONFIG_A_MAX_CONFIRM_BARS_1H} M15; 15M={REJECTION_MAX_CONFIRM_BARS_15M} M15\n"
       "REJECTION conferma: LONG chiusura M15 >= apertura rifiuto; SHORT chiusura M15 <= apertura rifiuto; uguaglianza ammessa; corpo percentuale e wick liberi; nessun filtro volume conferma\n"
