@@ -156,6 +156,14 @@ def rejection_range_valid(timeframe: str, high: float, low: float, atr: float) -
     return True  # 4H invariato.
   return atr > 0 and high - low + 1e-8 * atr >= minimum * atr
 
+def rejection_m15_sweep_valid(direction: str, bar: dict, level: float) -> bool:
+  # Solo M15: rottura effettiva con wick e chiusura oltre il livello verso il range.
+  if direction == "LONG":
+    return bar["l"] < level < bar["c"]
+  if direction == "SHORT":
+    return bar["c"] < level < bar["h"]
+  return False
+
 def detect_price_rejection(symbol: str, candles: list[dict], close_time: int,
              timeframe: str) -> Optional[RejectionSetup]:
   if timeframe == "4H":
@@ -203,6 +211,8 @@ def detect_price_rejection(symbol: str, candles: list[dict], close_time: int,
      and upper <= REJECTION_OPPOSITE_WICK_MAX + eps and bar["l"] <= bottom):
     direction, level, extreme = "LONG", bottom, float(bar["l"])
   else:
+    return None
+  if timeframe == "15M" and not rejection_m15_sweep_valid(direction, bar, level):
     return None
   atr = average_true_range(prior, REJECTION_ATR_PERIOD)
   if atr is None:
@@ -520,6 +530,12 @@ class SignalEngine:
           removed = True
           log.info("PRICE REJECTION %s SETUP RIPRISTINATO SCARTATO %s: range ATR insufficiente o non verificabile",
               setup.timeframe, setup.symbol)
+        elif setup.timeframe == "15M" and not rejection_m15_sweep_valid(
+            setup.direction, bars[0], setup.level):
+          self.rejection_setups.pop(key, None)
+          removed = True
+          log.info("PRICE REJECTION 15M SETUP RIPRISTINATO SCARTATO %s: livello 24h non rotto e recuperato",
+              setup.symbol)
       if removed:
         self.persist()
     status = (
@@ -528,6 +544,7 @@ class SignalEngine:
       "PRICE REJECTION 4H: wick rifiuto >=2x corpo; opposta <=5% range; livello 24h (6 barre)\n"
       "PRICE REJECTION 1H: wick rifiuto >=3x corpo; opposta <=5% range; livello 24h (24 barre)\n"
       "PRICE REJECTION 15M: wick rifiuto >=4x corpo; opposta <=5% range; livello 24h (96 barre)\n"
+      "REJECTION 15M: rottura stretta livello 24h con wick e chiusura strettamente dentro il livello\n"
       f"REJECTION volume 4H/1H >={REJECTION_VOLUME_MIN:.2f}x; 15M >={REJECTION_VOLUME_MIN_15M:.2f}x mediana delle 20 precedenti\n"
       f"REJECTION range totale (H-L): 1H >={REJECTION_MIN_RANGE_ATR_1H:.2f} ATR14; 15M >={REJECTION_MIN_RANGE_ATR_15M:.2f} ATR14; ATR precedente stesso timeframe; 4H senza filtro range\n"
       "REJECTION SHORT macro verde / LONG macro rossa; una M15 direzionale per tutti i timeframe\n"
