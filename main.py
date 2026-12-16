@@ -48,6 +48,10 @@ REJECTION_VOLUME_MIN = 1.20
 REJECTION_LOOKBACK_15M = 96
 REJECTION_WICK_BODY_15M = 4.0
 REJECTION_VOLUME_MIN_15M = 1.80
+# Confluenza 1H esclusivamente per PRICE REJECTION 15M.
+M15_H1_SWING_ATR = 1.50
+M15_H1_ZONE_ATR = 0.25
+M15_H1_SWEEP_MIN_ATR = 0.05  # Margine minimo oltre il pivot 1H, solo wick.
 REJECTION_CONFIRM_BARS_4H = 1
 REJECTION_CONFIRM_BARS_1H = 1
 REJECTION_MAX_CONFIRM_BARS = 6
@@ -164,6 +168,60 @@ def rejection_m15_sweep_valid(direction: str, bar: dict, level: float) -> bool:
     return bar["c"] < level < bar["h"]
   return False
 
+def m15_hourly_zone_match(candles: list[dict], rejection_open: int,
+             direction: str, level: float, rejection_bar: dict) -> bool:
+  # Solo 1H gia' chiuse PRIMA dell'apertura del rifiuto M15.
+  # Non usare l'ora che contiene il rifiuto, nemmeno alla chiusura dell'ora.
+  hourly = aggregate_closed([b for b in candles
+      if b["t"] + FIFTEEN_MIN_MS <= rejection_open], ONE_HOUR_MS)
+  if not hourly or hourly[-1]["t"] + ONE_HOUR_MS != (rejection_open // ONE_HOUR_MS) * ONE_HOUR_MS:
+    return False
+  # Non inferire validita' dei livelli attraverso buchi nello storico.
+  start = len(hourly) - 1
+  while start > 0 and hourly[start]["t"] == hourly[start-1]["t"] + ONE_HOUR_MS:
+    start -= 1
+  hourly = hourly[start:]
+  current_atr = average_true_range(hourly, REJECTION_ATR_PERIOD)
+  if current_atr is None or direction not in {"LONG", "SHORT"}:
+    return False
+  tolerance = M15_H1_ZONE_ATR * current_atr
+  # Orienta entrambi i lati come massimi: SHORT usa H, LONG usa -L.
+  sign = 1 if direction == "SHORT" else -1
+  edge = "h" if sign == 1 else "l"
+  target = sign * level
+  for i in range(REJECTION_ATR_PERIOD + 1, len(hourly) - 1):
+    pivot = sign * hourly[i][edge]
+    if abs(pivot - target) > tolerance or pivot <= sign * hourly[i-1][edge]:
+      continue
+    pivot_atr = average_true_range(hourly[:i], REJECTION_ATR_PERIOD)
+    if pivot_atr is None:
+      continue
+    # Swing significativo: arretramento in chiusura >=1.50 ATR1H,
+    # prima di un nuovo estremo; conferma solo in una candela successiva.
+    threshold = M15_H1_SWING_ATR * pivot_atr
+    confirmed = False
+    for later in hourly[i+1:]:
+      if not confirmed:
+        if sign * later[edge] > pivot:
+          break
+        if sign * later["c"] <= pivot - threshold:
+          confirmed = True
+      elif sign * later["c"] > pivot:
+        # Una chiusura oltre il livello invalida la zona precedente.
+        confirmed = False
+        break
+    if confirmed:
+      # La tolleranza 0.25 ATR serve solo ad abbinare 24h e pivot 1H.
+      # La wick deve superare il vero pivot di almeno 0.05 ATR1H;
+      # apertura e chiusura rimangono dalla parte interna del livello.
+      margin = M15_H1_SWEEP_MIN_ATR * current_atr
+      wick_tip = sign * rejection_bar[edge]
+      body_edge = max(sign * rejection_bar["o"], sign * rejection_bar["c"])
+      if (wick_tip > pivot and wick_tip - pivot + 1e-8 * current_atr >= margin
+          and body_edge <= pivot and sign * rejection_bar["c"] < pivot):
+        return True
+  return False
+
 def detect_price_rejection(symbol: str, candles: list[dict], close_time: int,
              timeframe: str) -> Optional[RejectionSetup]:
   if timeframe == "4H":
@@ -213,6 +271,8 @@ def detect_price_rejection(symbol: str, candles: list[dict], close_time: int,
   else:
     return None
   if timeframe == "15M" and not rejection_m15_sweep_valid(direction, bar, level):
+    return None
+  if timeframe == "15M" and not m15_hourly_zone_match(candles, bar["t"], direction, level, bar):
     return None
   atr = average_true_range(prior, REJECTION_ATR_PERIOD)
   if atr is None:
@@ -536,6 +596,13 @@ class SignalEngine:
           removed = True
           log.info("PRICE REJECTION 15M SETUP RIPRISTINATO SCARTATO %s: livello 24h non rotto e recuperato",
               setup.symbol)
+        elif setup.timeframe == "15M":
+          if not m15_hourly_zone_match(self.recent(setup.symbol), setup.macro_open_ms,
+                           setup.direction, setup.level, bars[0]):
+            self.rejection_setups.pop(key, None)
+            removed = True
+            log.info("PRICE REJECTION 15M SETUP RIPRISTINATO SCARTATO %s: confluenza 1H/24h non verificabile",
+                setup.symbol)
       if removed:
         self.persist()
     status = (
@@ -545,6 +612,8 @@ class SignalEngine:
       "PRICE REJECTION 1H: wick rifiuto >=3x corpo; opposta <=5% range; livello 24h (24 barre)\n"
       "PRICE REJECTION 15M: wick rifiuto >=4x corpo; opposta <=5% range; livello 24h (96 barre)\n"
       "REJECTION 15M: rottura stretta livello 24h con wick e chiusura strettamente dentro il livello\n"
+      f"REJECTION 15M: confluenza zona 1H confermata (reazione >= {M15_H1_SWING_ATR:.2f} ATR1H; distanza <= {M15_H1_ZONE_ATR:.2f} ATR1H); solo ore chiuse prima del rifiuto\n"
+      f"REJECTION 15M: wick oltre pivot 1H >= {M15_H1_SWEEP_MIN_ATR:.2f} ATR1H; corpo interno e chiusura strettamente recuperata\n"
       f"REJECTION volume 4H/1H >={REJECTION_VOLUME_MIN:.2f}x; 15M >={REJECTION_VOLUME_MIN_15M:.2f}x mediana delle 20 precedenti\n"
       f"REJECTION range totale (H-L): 1H >={REJECTION_MIN_RANGE_ATR_1H:.2f} ATR14; 15M >={REJECTION_MIN_RANGE_ATR_15M:.2f} ATR14; ATR precedente stesso timeframe; 4H senza filtro range\n"
       "REJECTION SHORT macro verde / LONG macro rossa; una M15 direzionale per tutti i timeframe\n"
