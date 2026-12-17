@@ -39,8 +39,10 @@ BOT_VERSION = "1.13"
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 ATR_PERIOD = 14
+REJECTION_LOOKBACK_6H = 4  # 24 ore antecedenti, su candele 6H.
 REJECTION_LOOKBACK_4H = 6
 REJECTION_LOOKBACK_1H = 24
+REJECTION_WICK_BODY_6H = 2.0
 REJECTION_WICK_BODY_4H = 2.0
 REJECTION_WICK_BODY_1H = 3.0
 REJECTION_OPPOSITE_WICK_MAX = 0.05
@@ -52,6 +54,8 @@ REJECTION_VOLUME_MIN_15M = 1.80
 M15_H1_SWING_ATR = 1.50
 M15_H1_ZONE_ATR = 0.25
 M15_H1_SWEEP_MIN_ATR = 0.05  # Margine minimo oltre il pivot 1H, solo wick.
+REJECTION_CONFIRM_BARS_6H = 1
+REJECTION_MAX_CONFIRM_BARS_6H = 12
 REJECTION_CONFIRM_BARS_4H = 1
 REJECTION_CONFIRM_BARS_1H = 1
 REJECTION_MAX_CONFIRM_BARS = 6
@@ -63,17 +67,19 @@ REJECTION_MIN_RANGE_ATR_15M = 2.00
 REJECTION_SL_ATR = 1.0
 REJECTION_TAKE_PROFITS_PERCENT = (0.005, 0.01, 0.015)
 REJECTION_MODE = "PRICE REJECTION"
-HISTORY_LIMIT = 420
+HISTORY_LIMIT = 420  # Storico invariato per 4H/1H/15M.
+HISTORY_LIMIT_6H = 540  # Almeno 21 barre 6H complete anche con disallineamento.
 FIFTEEN_MIN_MS = 15 * 60 * 1000
 ONE_HOUR_MS = 60 * 60 * 1000
 FOUR_HOURS_MS = 4 * ONE_HOUR_MS
+SIX_HOURS_MS = 6 * ONE_HOUR_MS
 EVENT_LOOP_POLL_SECONDS = 0.10
 EVENT_DEBOUNCE_SECONDS = 2.0
 EVENT_MAX_RETRY_SECONDS = 40.0
 REST_MIN_GAP_SECONDS = 0.14
 REST_FALLBACK_AFTER_CLOSE_SECONDS = 12.0
 REST_FALLBACK_RETRY_SECONDS = 180.0
-REST_HISTORY_LIMIT = 420
+REST_HISTORY_LIMIT = HISTORY_LIMIT_6H
 REST_TIMEOUT = 18
 BASE_HTTP = "https://fapi.binance.com"
 BASE_WS = "wss://fstream.binance.com/market/stream?streams="
@@ -157,7 +163,7 @@ def rejection_range_valid(timeframe: str, high: float, low: float, atr: float) -
   minimum = {"1H": REJECTION_MIN_RANGE_ATR_1H,
          "15M": REJECTION_MIN_RANGE_ATR_15M}.get(timeframe)
   if minimum is None:
-    return True  # 4H invariato.
+    return True  # 4H e 6H senza filtro range.
   return atr > 0 and high - low + 1e-8 * atr >= minimum * atr
 
 def rejection_m15_sweep_valid(direction: str, bar: dict, level: float) -> bool:
@@ -224,7 +230,10 @@ def m15_hourly_zone_match(candles: list[dict], rejection_open: int,
 
 def detect_price_rejection(symbol: str, candles: list[dict], close_time: int,
              timeframe: str) -> Optional[RejectionSetup]:
-  if timeframe == "4H":
+  if timeframe == "6H":
+    period, lookback, wick_multiple = (SIX_HOURS_MS, REJECTION_LOOKBACK_6H,
+                     REJECTION_WICK_BODY_6H)
+  elif timeframe == "4H":
     period, lookback, wick_multiple = (FOUR_HOURS_MS, REJECTION_LOOKBACK_4H,
                      REJECTION_WICK_BODY_4H)
   elif timeframe == "1H":
@@ -285,7 +294,8 @@ def detect_price_rejection(symbol: str, candles: list[dict], close_time: int,
   return RejectionSetup(symbol, direction, timeframe, bar["t"], close_time,
              level, extreme, atr, sl)
 def rejection_confirmation_window(timeframe: str) -> int:
-  count = {"4H": REJECTION_MAX_CONFIRM_BARS,
+  count = {"6H": REJECTION_MAX_CONFIRM_BARS_6H,
+       "4H": REJECTION_MAX_CONFIRM_BARS,
        "1H": REJECTION_CONFIG_A_MAX_CONFIRM_BARS_1H,
        "15M": REJECTION_MAX_CONFIRM_BARS_15M}[timeframe]
   return count * FIFTEEN_MIN_MS
@@ -305,7 +315,8 @@ def evaluate_price_rejection(setup: RejectionSetup, candles: list[dict],
   elapsed = close_time - setup.macro_close_ms
   if not (0 < elapsed <= rejection_confirmation_window(setup.timeframe)):
     return None
-  count = REJECTION_CONFIRM_BARS_4H if setup.timeframe == "4H" else REJECTION_CONFIRM_BARS_1H
+  count = (REJECTION_CONFIRM_BARS_6H if setup.timeframe == "6H" else
+       REJECTION_CONFIRM_BARS_4H if setup.timeframe == "4H" else REJECTION_CONFIRM_BARS_1H)
   recent = candles[-count:]
   if (len(recent) != count or recent[-1]["t"] + FIFTEEN_MIN_MS != close_time
       or recent[0]["t"] < setup.macro_close_ms
@@ -460,6 +471,7 @@ class SignalEngine:
     self.checked_1h: dict[str, int] = {}
     self.checked_15m: dict[str, int] = {}
     self.checked_4h: dict[str, int] = {}
+    self.checked_6h: dict[str, int] = {}
     self.scan_errors = 0
     self.pending: dict[str, tuple[int, float, float]] = {}
     self.events: queue.Queue[tuple[str, dict]] = queue.Queue(maxsize=4096)
@@ -481,7 +493,7 @@ class SignalEngine:
             continue
           setup = RejectionSetup(**value)
           if (setup.key == key and setup.symbol in SYMBOLS
-              and setup.timeframe in {"4H", "1H", "15M"}
+              and setup.timeframe in {"6H", "4H", "1H", "15M"}
               and setup.direction in {"LONG", "SHORT"}):
             destination[key] = setup
         except (TypeError, ValueError):
@@ -489,7 +501,7 @@ class SignalEngine:
     self.sent = set(self.state.get("sent", []))
     self.sent_slots: set[str] = set(self.state.get("sent_slots", []))
     self.outbox: dict[str, dict] = dict(self.state.get("outbox", {}))
-    rank = {"4H": 0, "1H": 1, "15M": 2}
+    rank = {"6H": 0, "4H": 1, "1H": 2, "15M": 3}
     selected: dict[str, tuple[str, dict]] = {}
     discarded_b_slots: set[str] = set()
     for old_key, payload in self.outbox.items():
@@ -560,11 +572,14 @@ class SignalEngine:
     for index, sym in enumerate(self.active_symbols, 1):
       try:
         loaded = self.rest.recent_bars(sym, REST_HISTORY_LIMIT)
-        if len(aggregate_closed(loaded, FOUR_HOURS_MS)) < max(
+        if len(aggregate_closed(loaded, SIX_HOURS_MS)) < max(
+            REJECTION_LOOKBACK_6H, REJECTION_ATR_PERIOD + 1, 20) + 1:
+          log.warning("Storico 6H insufficiente per PRICE REJECTION %s: %s barre M15", sym, len(loaded))
+        if len(aggregate_closed(loaded[-HISTORY_LIMIT:], FOUR_HOURS_MS)) < max(
             REJECTION_LOOKBACK_4H, REJECTION_ATR_PERIOD + 1, 20) + 1:
           log.warning("Storico 4H insufficiente per PRICE REJECTION %s: %s barre M15", sym, len(loaded))
         with self.lock:
-          self.bars[sym] = {bar["t"]: bar for bar in loaded[-HISTORY_LIMIT:]}
+          self.bars[sym] = {bar["t"]: bar for bar in loaded[-HISTORY_LIMIT_6H:]}
           if loaded:
             self.last_processed[sym] = loaded[-1]["t"]
       except Exception as exc:
@@ -580,7 +595,7 @@ class SignalEngine:
       for key, setup in list(self.rejection_setups.items()):
         if setup.timeframe not in {"1H", "15M"}:
           continue
-        bucket = self.bars.get(setup.symbol, {})
+        bucket = {b["t"]: b for b in self.recent(setup.symbol)}
         starts = range(setup.macro_open_ms, setup.macro_close_ms, FIFTEEN_MIN_MS)
         bars = [bucket.get(t) for t in starts]
         if (not bars or any(b is None for b in bars)
@@ -607,32 +622,34 @@ class SignalEngine:
         self.persist()
     status = (
       f"🟢 {BOT_NAME} V{BOT_VERSION} AVVIATO [SIMULAZIONE]\n"
-      f"{len(self.active_symbols)}/{len(SYMBOLS)} crypto USDT perpetual | SOLO PRICE REJECTION 4H/1H/15M\n"
+      f"{len(self.active_symbols)}/{len(SYMBOLS)} crypto USDT perpetual | SOLO PRICE REJECTION 6H/4H/1H/15M\n"
+      "PRICE REJECTION 6H: wick rifiuto >=2x corpo; opposta <=5% range; livello 24h (4 barre)\n"
       "PRICE REJECTION 4H: wick rifiuto >=2x corpo; opposta <=5% range; livello 24h (6 barre)\n"
       "PRICE REJECTION 1H: wick rifiuto >=3x corpo; opposta <=5% range; livello 24h (24 barre)\n"
       "PRICE REJECTION 15M: wick rifiuto >=4x corpo; opposta <=5% range; livello 24h (96 barre)\n"
       "REJECTION 15M: rottura stretta livello 24h con wick e chiusura strettamente dentro il livello\n"
       f"REJECTION 15M: confluenza zona 1H confermata (reazione >= {M15_H1_SWING_ATR:.2f} ATR1H; distanza <= {M15_H1_ZONE_ATR:.2f} ATR1H); solo ore chiuse prima del rifiuto\n"
       f"REJECTION 15M: wick oltre pivot 1H >= {M15_H1_SWEEP_MIN_ATR:.2f} ATR1H; corpo interno e chiusura strettamente recuperata\n"
-      f"REJECTION volume 4H/1H >={REJECTION_VOLUME_MIN:.2f}x; 15M >={REJECTION_VOLUME_MIN_15M:.2f}x mediana delle 20 precedenti\n"
-      f"REJECTION range totale (H-L): 1H >={REJECTION_MIN_RANGE_ATR_1H:.2f} ATR14; 15M >={REJECTION_MIN_RANGE_ATR_15M:.2f} ATR14; ATR precedente stesso timeframe; 4H senza filtro range\n"
+      f"REJECTION volume 6H/4H/1H >={REJECTION_VOLUME_MIN:.2f}x; 15M >={REJECTION_VOLUME_MIN_15M:.2f}x mediana delle 20 precedenti\n"
+      f"REJECTION range totale (H-L): 1H >={REJECTION_MIN_RANGE_ATR_1H:.2f} ATR14; 15M >={REJECTION_MIN_RANGE_ATR_15M:.2f} ATR14; ATR precedente stesso timeframe; 6H/4H senza filtro range\n"
       "REJECTION SHORT macro verde / LONG macro rossa; una M15 direzionale per tutti i timeframe\n"
-      f"REJECTION attesa max: 4H={REJECTION_MAX_CONFIRM_BARS} M15; 1H={REJECTION_CONFIG_A_MAX_CONFIRM_BARS_1H} M15; 15M={REJECTION_MAX_CONFIRM_BARS_15M} M15\n"
+      f"REJECTION attesa max: 6H={REJECTION_MAX_CONFIRM_BARS_6H} M15; 4H={REJECTION_MAX_CONFIRM_BARS} M15; 1H={REJECTION_CONFIG_A_MAX_CONFIRM_BARS_1H} M15; 15M={REJECTION_MAX_CONFIRM_BARS_15M} M15\n"
       "REJECTION conferma: LONG chiusura M15 >= apertura rifiuto; SHORT chiusura M15 <= apertura rifiuto; uguaglianza ammessa; corpo percentuale e wick liberi; nessun filtro volume conferma\n"
       "REJECTION 15M: SL oltre estremo di rifiuto e conferma +/-1 ATR15 precedente\n"
       "REJECTION SL estremo wick +/-1 ATR14 macro; TP 0.50% / 1.00% / 1.50% dall'Entry\n"
-      "REJECTION ANTIDUPLICATI: 4H > 1H > 15M; M15 non blocca setup macro successivi\n"
+      "REJECTION ANTIDUPLICATI: 6H > 4H > 1H > 15M; M15 non blocca setup macro successivi\n"
       "ANTIDUPLICATI: una notifica per coppia e chiusura 15m"
     )
     log.info("%s", status)
-  def recent(self, symbol: str) -> list[dict]:
-    return [v for _, v in sorted(self.bars.get(symbol, {}).items())]
+  def recent(self, symbol: str, *, timeframe: str = "15M") -> list[dict]:
+    limit = HISTORY_LIMIT_6H if timeframe == "6H" else HISTORY_LIMIT
+    return [v for _, v in sorted(self.bars.get(symbol, {}).items())][-limit:]
   def merge(self, symbol: str, additions: list[dict]) -> None:
     bucket = self.bars.setdefault(symbol, {})
     for c in additions:
       bucket[c["t"]] = c
-    if len(bucket) > HISTORY_LIMIT:
-      for old in sorted(bucket)[:-HISTORY_LIMIT]:
+    if len(bucket) > HISTORY_LIMIT_6H:
+      for old in sorted(bucket)[:-HISTORY_LIMIT_6H]:
         bucket.pop(old, None)
   def websocket_loop(self) -> None:
     retry = 1
@@ -729,13 +746,13 @@ class SignalEngine:
   def process_rejection(self, symbol: str, bar_t: int, timeframe: str) -> None:
     close_t = bar_t + FIFTEEN_MIN_MS
     window = rejection_confirmation_window(timeframe)
-    period = {"4H": FOUR_HOURS_MS, "1H": ONE_HOUR_MS, "15M": FIFTEEN_MIN_MS}[timeframe]
+    period = {"6H": SIX_HOURS_MS, "4H": FOUR_HOURS_MS, "1H": ONE_HOUR_MS, "15M": FIFTEEN_MIN_MS}[timeframe]
     with self.lock:
-      history = self.recent(symbol)
+      history = self.recent(symbol, timeframe=timeframe)
       if not history or history[-1]["t"] != bar_t:
         return
       changed = False
-      if timeframe == "4H" and close_t % ONE_HOUR_MS == 0:
+      if timeframe in {"6H", "4H"} and close_t % ONE_HOUR_MS == 0:
         for key, old in list(self.rejection_sent.items()):
           if close_t - old.macro_close_ms > 48 * ONE_HOUR_MS:
             self.rejection_sent.pop(key, None)
@@ -768,10 +785,11 @@ class SignalEngine:
           continue
         if close_t <= setup.macro_close_ms:
           continue
-        # 4H > 1H > 15M. La nuova M15 non blocca mai i timeframe maggiori.
+        # 6H > 4H > 1H > 15M; gerarchia preesistente conservata.
         blocked = any(
-          ((timeframe == "1H" and other.timeframe == "4H")
-           or (timeframe == "15M" and other.timeframe in {"4H", "1H"}))
+          ((timeframe == "4H" and other.timeframe == "6H")
+           or (timeframe == "1H" and other.timeframe in {"6H", "4H"})
+           or (timeframe == "15M" and other.timeframe in {"6H", "4H", "1H"}))
           and rejection_same_episode(setup, other)
           and other.macro_close_ms <= close_t <= other.macro_close_ms + rejection_confirmation_window(other.timeframe)
           for other in self.rejection_setups.values())
@@ -826,8 +844,9 @@ class SignalEngine:
             self.pending.pop(sym, None)
           continue
         try:
-          # I tre timeframe PRICE REJECTION non dipendono dai dati BTC.
-          # Prima i timeframe originali, poi la nuova M15.
+          # I quattro timeframe PRICE REJECTION non dipendono dai dati BTC.
+          # Prima il nuovo timeframe superiore, poi quelli originali.
+          self.process_rejection(sym, bar_t, "6H")
           self.process_rejection(sym, bar_t, "4H")
           self.process_rejection(sym, bar_t, "1H")
           self.process_rejection(sym, bar_t, "15M")
@@ -836,6 +855,8 @@ class SignalEngine:
             if history and history[-1]["t"] == bar_t:
               close_t = bar_t + FIFTEEN_MIN_MS
               self.checked_15m[sym] = bar_t
+              if close_t % SIX_HOURS_MS == 0:
+                self.checked_6h[sym] = close_t
               if close_t % FOUR_HOURS_MS == 0:
                 self.checked_4h[sym] = close_t
               if close_t % ONE_HOUR_MS == 0:
@@ -857,6 +878,7 @@ class SignalEngine:
         last_health = time.monotonic()
         bar_t = (now_ms() // FIFTEEN_MIN_MS - 1) * FIFTEEN_MIN_MS
         hour4_end = (now_ms() // FOUR_HOURS_MS) * FOUR_HOURS_MS
+        hour6_end = (now_ms() // SIX_HOURS_MS) * SIX_HOURS_MS
         with self.lock:
           total = len(self.active_symbols)
           feed = sum(bar_t in self.bars.get(s, {}) for s in self.active_symbols)
@@ -869,7 +891,10 @@ class SignalEngine:
           hour_end = (now_ms() // ONE_HOUR_MS) * ONE_HOUR_MS
           checked_1h = sum(self.checked_1h.get(s) == hour_end for s in self.active_symbols)
           log.info("SCAN 1H | controllate %d/%d", checked_1h, total)
-          log.info("SCAN PRICE REJECTION | setup 4H %d | setup 1H %d | setup 15M %d",
+          checked_6h = sum(self.checked_6h.get(s) == hour6_end for s in self.active_symbols)
+          log.info("SCAN 6H | controllate %d/%d", checked_6h, total)
+          log.info("SCAN PRICE REJECTION | setup 6H %d | setup 4H %d | setup 1H %d | setup 15M %d",
+              sum(s.timeframe == "6H" for s in self.rejection_setups.values()),
               sum(s.timeframe == "4H" for s in self.rejection_setups.values()),
               sum(s.timeframe == "1H" for s in self.rejection_setups.values()),
               sum(s.timeframe == "15M" for s in self.rejection_setups.values()))
@@ -893,7 +918,7 @@ class SignalEngine:
     sender.start()
     self.event_loop()
 def main() -> None:
-  log.info("AVVIO %s V%s: 60 crypto; SOLO PRICE REJECTION 4H/1H/15M; scan EVENT-DRIVEN",
+  log.info("AVVIO %s V%s: 60 crypto; SOLO PRICE REJECTION 6H/4H/1H/15M; scan EVENT-DRIVEN",
       BOT_NAME, BOT_VERSION)
   if not TOKEN or not CHAT_ID:
     raise RuntimeError("Imposta TELEGRAM_BOT_TOKEN e TELEGRAM_CHAT_ID nelle Variables di Railway")
