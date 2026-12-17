@@ -47,9 +47,17 @@ REJECTION_WICK_BODY_4H = 2.0
 REJECTION_WICK_BODY_1H = 3.0
 REJECTION_OPPOSITE_WICK_MAX = 0.05
 REJECTION_VOLUME_MIN = 1.20
-REJECTION_LOOKBACK_15M = 192
+REJECTION_LOOKBACK_15M = 96
 REJECTION_WICK_BODY_15M = 4.0
-REJECTION_VOLUME_MIN_15M = 1.80
+REJECTION_VOLUME_MIN_15M = 1.50
+# StochRSI solo per 1H e 15M (RSI Wilder, Stoch 14, SMA K/D 3/3).
+STOCH_RSI_PERIOD = 14
+STOCH_PERIOD = 14
+STOCH_K_SMOOTH = 3
+STOCH_D_SMOOTH = 3
+STOCH_SHORT_ZONE = 70.0
+STOCH_LONG_ZONE = 30.0
+STOCH_HISTORY_BARS = 80  # warm-up fisso, ancorato alla chiusura del rifiuto.
 REJECTION_CONFIRM_BARS_6H = 1
 REJECTION_MAX_CONFIRM_BARS_6H = 12
 REJECTION_CONFIRM_BARS_4H = 1
@@ -140,6 +148,92 @@ def aggregate_closed(candles_15m: list[dict], period_ms: int) -> list[dict]:
       "c": bars[-1]["c"], "v": sum(b["v"] for b in bars),
     })
   return result
+def stochrsi_kd(closes: list[float]) -> Optional[tuple[float, float]]:
+  # RSI di Wilder: seed SMA e aggiornamento ricorsivo; StochRSI su scala 0-100.
+  n = STOCH_RSI_PERIOD
+  if len(closes) < n + STOCH_PERIOD + STOCH_K_SMOOTH + STOCH_D_SMOOTH - 2:
+    return None
+  changes = [b - a for a, b in zip(closes, closes[1:])]
+  gain = sum(max(x, 0.0) for x in changes[:n]) / n
+  loss = sum(max(-x, 0.0) for x in changes[:n]) / n
+  def rsi_value() -> float:
+    if loss == 0.0:
+      return 100.0 if gain > 0.0 else 50.0
+    return 100.0 - 100.0 / (1.0 + gain / loss)
+  rsi = [rsi_value()]
+  for x in changes[n:]:
+    gain = (gain * (n - 1) + max(x, 0.0)) / n
+    loss = (loss * (n - 1) + max(-x, 0.0)) / n
+    rsi.append(rsi_value())
+  raw: list[Optional[float]] = []
+  for i in range(STOCH_PERIOD - 1, len(rsi)):
+    sample = rsi[i - STOCH_PERIOD + 1:i + 1]
+    lo, hi = min(sample), max(sample)
+    # Range RSI nullo: oscillatore indefinito, non inventare incroci.
+    raw.append(100.0 * (sample[-1] - lo) / (hi - lo) if hi > lo else None)
+  needed = STOCH_K_SMOOTH + STOCH_D_SMOOTH - 1
+  if len(raw) < needed or any(x is None for x in raw[-needed:]):
+    return None
+  tail = [float(x) for x in raw[-needed:] if x is not None]
+  k = [sum(tail[i:i + STOCH_K_SMOOTH]) / STOCH_K_SMOOTH
+       for i in range(STOCH_D_SMOOTH)]
+  return k[-1], sum(k) / STOCH_D_SMOOTH
+
+def stochrsi_snapshot(candles: list[dict], timeframe: str, anchor: int,
+                      cutoff: int) -> Optional[tuple[float, float]]:
+  # Mai usare prezzi successivi al cutoff. Per 1H il close provvisorio
+  # dell'ora corrente e' l'ultimo close M15 disponibile a quel preciso istante.
+  period = ONE_HOUR_MS if timeframe == "1H" else FIFTEEN_MIN_MS
+  start = anchor - STOCH_HISTORY_BARS * period
+  bars = [b for b in candles if start <= b["t"] < cutoff
+          and b["t"] + FIFTEEN_MIN_MS <= cutoff]
+  if not bars or bars[-1]["t"] + FIFTEEN_MIN_MS != cutoff:
+    return None
+  # Non calcolare indicatori attraversando buchi di storico. Consenti solo
+  # il segmento contiguo finale; per 1H deve iniziare su un'ora completa.
+  first = len(bars) - 1
+  while first > 0 and bars[first]["t"] - bars[first - 1]["t"] == FIFTEEN_MIN_MS:
+    first -= 1
+  bars = bars[first:]
+  if timeframe == "1H":
+    bars = [b for b in bars if b["t"] >= ((bars[0]["t"] + period - 1) // period) * period]
+    if not bars:
+      return None
+    # Il prezzo di chiusura basta per RSI/StochRSI; ogni ora compare una sola volta.
+    hourly_closes: dict[int, float] = {}
+    for b in bars:
+      hourly_closes[b["t"] // period] = float(b["c"])
+    closes = list(hourly_closes.values())
+  else:
+    closes = [float(b["c"]) for b in bars]
+  return stochrsi_kd(closes)
+
+def stochrsi_directional_cross(previous: Optional[tuple[float, float]],
+                               current: Optional[tuple[float, float]],
+                               direction: str) -> bool:
+  if previous is None or current is None:
+    return False
+  kp, dp = previous
+  k, d = current
+  if direction == "SHORT":
+    return kp >= STOCH_SHORT_ZONE and kp >= dp and k < d
+  if direction == "LONG":
+    return kp <= STOCH_LONG_ZONE and kp <= dp and k > d
+  return False
+
+def rejection_stochrsi_valid(setup: RejectionSetup, candles: list[dict],
+                              close_time: int) -> bool:
+  # La conferma classica rimane necessaria; basta un incrocio sul rifiuto
+  # oppure esattamente sul M15 che conferma. Non serve un incrocio doppio.
+  anchor = setup.macro_close_ms
+  period = ONE_HOUR_MS if setup.timeframe == "1H" else FIFTEEN_MIN_MS
+  def snapshot(cutoff: int) -> Optional[tuple[float, float]]:
+    return stochrsi_snapshot(candles, setup.timeframe, anchor, cutoff)
+  if stochrsi_directional_cross(snapshot(anchor - period), snapshot(anchor), setup.direction):
+    return True
+  return stochrsi_directional_cross(snapshot(close_time - FIFTEEN_MIN_MS),
+                                    snapshot(close_time), setup.direction)
+
 @dataclass
 class RejectionSetup:
   symbol: str
@@ -279,6 +373,8 @@ def evaluate_price_rejection(setup: RejectionSetup, candles: list[dict],
   if setup.direction == "LONG" and entry + price_eps < reference:
     return None
   if setup.direction == "SHORT" and entry - price_eps > reference:
+    return None
+  if setup.timeframe in {"1H", "15M"} and not rejection_stochrsi_valid(setup, candles, close_time):
     return None
   sl = setup.sl
   if setup.timeframe == "15M":
@@ -546,18 +642,18 @@ class SignalEngine:
           log.info("PRICE REJECTION %s SETUP RIPRISTINATO SCARTATO %s: range ATR insufficiente o non verificabile",
               setup.timeframe, setup.symbol)
         elif setup.timeframe == "15M":
-          # Rivalida il setup pendente sul nuovo livello 48h, senza usare candele future.
+          # Rivalida il setup pendente sul nuovo livello 24h, senza usare candele future.
           candidate = detect_price_rejection(setup.symbol, self.recent(setup.symbol),
                             setup.macro_close_ms, "15M")
           if candidate is None or candidate.direction != setup.direction:
             self.rejection_setups.pop(key, None)
             removed = True
-            log.info("PRICE REJECTION 15M SETUP RIPRISTINATO SCARTATO %s: livello 48h non rotto e recuperato o storico insufficiente",
+            log.info("PRICE REJECTION 15M SETUP RIPRISTINATO SCARTATO %s: livello 24h non rotto e recuperato o storico insufficiente",
                 setup.symbol)
           elif candidate != setup:
             self.rejection_setups[key] = candidate
             removed = True
-            log.info("PRICE REJECTION 15M SETUP RIPRISTINATO AGGIORNATO %s: livello 48h", setup.symbol)
+            log.info("PRICE REJECTION 15M SETUP RIPRISTINATO AGGIORNATO %s: livello 24h", setup.symbol)
       if removed:
         self.persist()
     status = (
@@ -566,13 +662,15 @@ class SignalEngine:
       "PRICE REJECTION 6H: wick rifiuto >=2x corpo; opposta <=5% range; livello 24h (4 barre)\n"
       "PRICE REJECTION 4H: wick rifiuto >=2x corpo; opposta <=5% range; livello 24h (6 barre)\n"
       "PRICE REJECTION 1H: wick rifiuto >=3x corpo; opposta <=5% range; livello 24h (24 barre)\n"
-      "PRICE REJECTION 15M: wick rifiuto >=4x corpo; opposta <=5% range; livello 48h (192 barre)\n"
-      "REJECTION 15M: rottura stretta livello 48h con wick e chiusura strettamente dentro il livello\n"
+      "PRICE REJECTION 15M: wick rifiuto >=4x corpo; opposta <=5% range; livello 24h (96 barre)\n"
+      "REJECTION 15M: rottura stretta livello 24h con wick e chiusura strettamente dentro il livello\n"
       f"REJECTION volume 6H/4H/1H >={REJECTION_VOLUME_MIN:.2f}x; 15M >={REJECTION_VOLUME_MIN_15M:.2f}x mediana delle 20 precedenti\n"
       f"REJECTION range totale (H-L): 1H >={REJECTION_MIN_RANGE_ATR_1H:.2f} ATR14; 15M >={REJECTION_MIN_RANGE_ATR_15M:.2f} ATR14; ATR precedente stesso timeframe; 6H/4H senza filtro range\n"
       "REJECTION SHORT macro verde / LONG macro rossa; una M15 direzionale per tutti i timeframe\n"
       f"REJECTION attesa max: 6H={REJECTION_MAX_CONFIRM_BARS_6H} M15; 4H={REJECTION_MAX_CONFIRM_BARS} M15; 1H={REJECTION_CONFIG_A_MAX_CONFIRM_BARS_1H} M15; 15M={REJECTION_MAX_CONFIRM_BARS_15M} M15\n"
       "REJECTION conferma: LONG chiusura M15 >= apertura rifiuto; SHORT chiusura M15 <= apertura rifiuto; uguaglianza ammessa; corpo percentuale e wick liberi; nessun filtro volume conferma\n"
+      "STOCHRSI 1H/15M: RSI14 Wilder, Stoch14, K3/D3; SHORT incrocio K sotto D da K>=70; LONG K sopra D da K<=30\n"
+      "STOCHRSI: incrocio sul rifiuto oppure sul M15 di conferma; 1H aggiornato a ogni M15 chiusa (ora corrente provvisoria)\n"
       "REJECTION 15M: SL oltre estremo di rifiuto e conferma +/-1 ATR15 precedente\n"
       "REJECTION SL estremo wick +/-1 ATR14 macro; TP 0.50% / 1.00% / 1.50% dall'Entry\n"
       "REJECTION ANTIDUPLICATI: 6H > 4H > 1H > 15M; M15 non blocca setup macro successivi\n"
@@ -710,7 +808,7 @@ class SignalEngine:
           self.rejection_setups[candidate.key] = candidate
           changed = True
           log.info("PRICE REJECTION SETUP %s %s %s livello%s %s estremo %s",
-              timeframe, symbol, candidate.direction, "48h" if timeframe == "15M" else "24h", price_string(candidate.level),
+              timeframe, symbol, candidate.direction, "24h", price_string(candidate.level),
               price_string(candidate.rejection_price))
       for key, setup in list(self.rejection_setups.items()):
         if setup.symbol != symbol or setup.timeframe != timeframe:
