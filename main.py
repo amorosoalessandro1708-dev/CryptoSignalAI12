@@ -48,7 +48,7 @@ REJECTION_WICK_BODY_1H = 3.0
 REJECTION_OPPOSITE_WICK_MAX = 0.05
 REJECTION_VOLUME_MIN = 1.20
 REJECTION_LOOKBACK_15M = 96
-REJECTION_WICK_BODY_15M = 4.0
+REJECTION_WICK_BODY_15M = 3.0
 REJECTION_VOLUME_MIN_15M = 1.50
 # StochRSI solo per 1H e 15M (RSI Wilder, Stoch 14, SMA K/D 3/3).
 STOCH_RSI_PERIOD = 14
@@ -662,7 +662,7 @@ class SignalEngine:
       "PRICE REJECTION 6H: wick rifiuto >=2x corpo; opposta <=5% range; livello 24h (4 barre)\n"
       "PRICE REJECTION 4H: wick rifiuto >=2x corpo; opposta <=5% range; livello 24h (6 barre)\n"
       "PRICE REJECTION 1H: wick rifiuto >=3x corpo; opposta <=5% range; livello 24h (24 barre)\n"
-      "PRICE REJECTION 15M: wick rifiuto >=4x corpo; opposta <=5% range; livello 24h (96 barre)\n"
+      "PRICE REJECTION 15M: wick rifiuto >=3x corpo; opposta <=5% range; livello 24h (96 barre)\n"
       "REJECTION 15M: rottura stretta livello 24h con wick e chiusura strettamente dentro il livello\n"
       f"REJECTION volume 6H/4H/1H >={REJECTION_VOLUME_MIN:.2f}x; 15M >={REJECTION_VOLUME_MIN_15M:.2f}x mediana delle 20 precedenti\n"
       f"REJECTION range totale (H-L): 1H >={REJECTION_MIN_RANGE_ATR_1H:.2f} ATR14; 15M >={REJECTION_MIN_RANGE_ATR_15M:.2f} ATR14; ATR precedente stesso timeframe; 6H/4H senza filtro range\n"
