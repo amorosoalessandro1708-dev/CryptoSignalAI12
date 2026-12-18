@@ -210,15 +210,19 @@ def stochrsi_snapshot(candles: list[dict], timeframe: str, anchor: int,
 
 def stochrsi_directional_cross(previous: Optional[tuple[float, float]],
                                current: Optional[tuple[float, float]],
-                               direction: str) -> bool:
+                               direction: str,
+                               rejection: Optional[tuple[float, float]] = None) -> bool:
   if previous is None or current is None:
     return False
   kp, dp = previous
   k, d = current
+  # Solo sulla conferma: la zona estrema puo' essere stata raggiunta sul rifiuto.
   if direction == "SHORT":
-    return kp >= STOCH_SHORT_ZONE and kp >= dp and k < d
+    zone_ok = kp >= STOCH_SHORT_ZONE or (rejection is not None and rejection[0] >= STOCH_SHORT_ZONE)
+    return zone_ok and kp >= dp and k < d
   if direction == "LONG":
-    return kp <= STOCH_LONG_ZONE and kp <= dp and k > d
+    zone_ok = kp <= STOCH_LONG_ZONE or (rejection is not None and rejection[0] <= STOCH_LONG_ZONE)
+    return zone_ok and kp <= dp and k > d
   return False
 
 def rejection_stochrsi_valid(setup: RejectionSetup, candles: list[dict],
@@ -229,10 +233,11 @@ def rejection_stochrsi_valid(setup: RejectionSetup, candles: list[dict],
   period = ONE_HOUR_MS if setup.timeframe == "1H" else FIFTEEN_MIN_MS
   def snapshot(cutoff: int) -> Optional[tuple[float, float]]:
     return stochrsi_snapshot(candles, setup.timeframe, anchor, cutoff)
-  if stochrsi_directional_cross(snapshot(anchor - period), snapshot(anchor), setup.direction):
+  rejection = snapshot(anchor)
+  if stochrsi_directional_cross(snapshot(anchor - period), rejection, setup.direction):
     return True
   return stochrsi_directional_cross(snapshot(close_time - FIFTEEN_MIN_MS),
-                                    snapshot(close_time), setup.direction)
+                                    snapshot(close_time), setup.direction, rejection=rejection)
 
 @dataclass
 class RejectionSetup:
@@ -669,7 +674,7 @@ class SignalEngine:
       "REJECTION SHORT macro verde / LONG macro rossa; una M15 direzionale per tutti i timeframe\n"
       f"REJECTION attesa max: 6H={REJECTION_MAX_CONFIRM_BARS_6H} M15; 4H={REJECTION_MAX_CONFIRM_BARS} M15; 1H={REJECTION_CONFIG_A_MAX_CONFIRM_BARS_1H} M15; 15M={REJECTION_MAX_CONFIRM_BARS_15M} M15\n"
       "REJECTION conferma: LONG chiusura M15 >= apertura rifiuto; SHORT chiusura M15 <= apertura rifiuto; uguaglianza ammessa; corpo percentuale e wick liberi; nessun filtro volume conferma\n"
-      "STOCHRSI 1H/15M: RSI14 Wilder, Stoch14, K3/D3; SHORT incrocio K sotto D da K>=70; LONG K sopra D da K<=30\n"
+      "STOCHRSI 1H/15M: RSI14 Wilder, Stoch14, K3/D3; SHORT incrocio K sotto D; LONG K sopra D; zona K>=70 SHORT / K<=30 LONG prima dell'incrocio oppure sul rifiuto (solo per incrocio sulla conferma)\n"
       "STOCHRSI: incrocio sul rifiuto oppure sul M15 di conferma; 1H aggiornato a ogni M15 chiusa (ora corrente provvisoria)\n"
       "REJECTION 15M: SL oltre estremo di rifiuto e conferma +/-1 ATR15 precedente\n"
       "REJECTION SL estremo wick +/-1 ATR14 macro; TP 0.50% / 1.00% / 1.50% dall'Entry\n"
