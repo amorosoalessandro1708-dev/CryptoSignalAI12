@@ -328,10 +328,10 @@ def detect_price_rejection(symbol: str, candles: list[dict], close_time: int,
   top = max(b["h"] for b in levels)
   bottom = min(b["l"] for b in levels)
   eps = 1e-8
-  if (is_bull(bar) and upper + eps >= wick_multiple * body
+  if ((timeframe in {"1H", "15M"} or is_bull(bar)) and upper + eps >= wick_multiple * body
       and lower <= REJECTION_OPPOSITE_WICK_MAX + eps and bar["h"] >= top):
     direction, level, extreme = "SHORT", top, float(bar["h"])
-  elif (is_bear(bar) and lower + eps >= wick_multiple * body
+  elif ((timeframe in {"1H", "15M"} or is_bear(bar)) and lower + eps >= wick_multiple * body
      and upper <= REJECTION_OPPOSITE_WICK_MAX + eps and bar["l"] <= bottom):
     direction, level, extreme = "LONG", bottom, float(bar["l"])
   else:
@@ -687,7 +687,7 @@ class SignalEngine:
       "REJECTION 15M: rottura stretta livello 24h con wick e chiusura strettamente dentro il livello\n"
       f"REJECTION volume 6H/4H/1H >={REJECTION_VOLUME_MIN:.2f}x; 15M >={REJECTION_VOLUME_MIN_15M:.2f}x mediana delle 20 precedenti\n"
       f"REJECTION range totale (H-L): 1H >={REJECTION_MIN_RANGE_ATR_1H:.2f} ATR14; 15M >={REJECTION_MIN_RANGE_ATR_15M:.2f} ATR14; ATR precedente stesso timeframe; 6H/4H senza filtro range\n"
-      "REJECTION SHORT macro verde / LONG macro rossa; una M15 direzionale per tutti i timeframe\n"
+      "REJECTION 6H/4H: SHORT rifiuto verde / LONG rifiuto rosso; 1H/15M: rifiuto verde o rosso per LONG e SHORT; una M15 direzionale per tutti i timeframe\n"
       f"REJECTION attesa max: 6H={REJECTION_MAX_CONFIRM_BARS_6H} M15; 4H={REJECTION_MAX_CONFIRM_BARS} M15; 1H={REJECTION_CONFIG_A_MAX_CONFIRM_BARS_1H} M15; 15M={REJECTION_MAX_CONFIRM_BARS_15M} M15\n"
       "REJECTION conferma: LONG chiusura M15 >= apertura rifiuto; SHORT chiusura M15 <= apertura rifiuto; uguaglianza ammessa; corpo percentuale e wick liberi; nessun filtro volume conferma\n"
       "STOCHRSI 1H/15M: RSI14 Wilder, Stoch14, K3/D3; SHORT incrocio K sotto D; LONG K sopra D; zona K>=70 SHORT / K<=30 LONG prima dell'incrocio oppure sul rifiuto (solo per incroci successivi al rifiuto)\n"
