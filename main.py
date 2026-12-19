@@ -46,6 +46,7 @@ REJECTION_WICK_BODY_6H = 2.0
 REJECTION_WICK_BODY_4H = 2.0
 REJECTION_WICK_BODY_1H = 3.0
 REJECTION_OPPOSITE_WICK_MAX = 0.05
+REJECTION_OPPOSITE_WICK_MAX_1H_15M = 0.08
 REJECTION_VOLUME_MIN = 1.20
 REJECTION_LOOKBACK_15M = 96
 REJECTION_WICK_BODY_15M = 3.0
@@ -328,11 +329,12 @@ def detect_price_rejection(symbol: str, candles: list[dict], close_time: int,
   top = max(b["h"] for b in levels)
   bottom = min(b["l"] for b in levels)
   eps = 1e-8
+  opposite_wick_max = REJECTION_OPPOSITE_WICK_MAX_1H_15M if timeframe in {"1H", "15M"} else REJECTION_OPPOSITE_WICK_MAX
   if ((timeframe in {"1H", "15M"} or is_bull(bar)) and upper + eps >= wick_multiple * body
-      and lower <= REJECTION_OPPOSITE_WICK_MAX + eps and bar["h"] >= top):
+      and lower <= opposite_wick_max + eps and bar["h"] >= top):
     direction, level, extreme = "SHORT", top, float(bar["h"])
   elif ((timeframe in {"1H", "15M"} or is_bear(bar)) and lower + eps >= wick_multiple * body
-     and upper <= REJECTION_OPPOSITE_WICK_MAX + eps and bar["l"] <= bottom):
+     and upper <= opposite_wick_max + eps and bar["l"] <= bottom):
     direction, level, extreme = "LONG", bottom, float(bar["l"])
   else:
     return None
@@ -682,8 +684,8 @@ class SignalEngine:
       f"{len(self.active_symbols)}/{len(SYMBOLS)} crypto USDT perpetual | SOLO PRICE REJECTION 6H/4H/1H/15M\n"
       "PRICE REJECTION 6H: wick rifiuto >=2x corpo; opposta <=5% range; livello 24h (4 barre)\n"
       "PRICE REJECTION 4H: wick rifiuto >=2x corpo; opposta <=5% range; livello 24h (6 barre)\n"
-      "PRICE REJECTION 1H: wick rifiuto >=3x corpo; opposta <=5% range; livello 24h (24 barre)\n"
-      "PRICE REJECTION 15M: wick rifiuto >=3x corpo; opposta <=5% range; livello 24h (96 barre)\n"
+      "PRICE REJECTION 1H: wick rifiuto >=3x corpo; opposta <=8% range; livello 24h (24 barre)\n"
+      "PRICE REJECTION 15M: wick rifiuto >=3x corpo; opposta <=8% range; livello 24h (96 barre)\n"
       "REJECTION 15M: rottura stretta livello 24h con wick e chiusura strettamente dentro il livello\n"
       f"REJECTION volume 6H/4H/1H >={REJECTION_VOLUME_MIN:.2f}x; 15M >={REJECTION_VOLUME_MIN_15M:.2f}x mediana delle 20 precedenti\n"
       f"REJECTION range totale (H-L): 1H >={REJECTION_MIN_RANGE_ATR_1H:.2f} ATR14; 15M >={REJECTION_MIN_RANGE_ATR_15M:.2f} ATR14; ATR precedente stesso timeframe; 6H/4H senza filtro range\n"
